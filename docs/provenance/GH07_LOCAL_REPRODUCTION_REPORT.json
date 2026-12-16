@@ -1,0 +1,26 @@
+{
+  "status": "PASS",
+  "source_manifest_sha256": "6068b1226757f2d28c83f5714cf9c00c14b541b7060e478084dd69880ebdb790",
+  "source_files_verified": 51,
+  "figure_points": {
+    "Figure1": 48,
+    "Figure2": 40,
+    "FigureS1": 32
+  },
+  "total_points": 120,
+  "max_absolute_percent_difference": {
+    "Figure1": 0.0,
+    "Figure2": 0.0,
+    "FigureS1": 0.0
+  },
+  "absolute_tolerance_percentage_points": 1e-10,
+  "qc_ledger_rows": 26,
+  "graphics_format_checks": 9,
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "dependencies": {
+    "numpy": "2.3.5",
+    "pandas": "2.2.3",
+    "matplotlib": "3.10.8"
+  },
+  "scope": "Three revised figures from frozen reporting tables; not genome-level reproduction or pixel/byte equivalence"
+}

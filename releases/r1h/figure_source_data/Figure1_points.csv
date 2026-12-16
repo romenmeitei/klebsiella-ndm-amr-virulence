@@ -1,0 +1,49 @@
+Panel,Series,Epoch,Percent
+Figure1A,Any carbapenemase,2010-2014,53.9186
+Figure1A,Any carbapenemase,2015-2019,57.8187
+Figure1A,Any carbapenemase,2020-2024,60.7054
+Figure1A,Any carbapenemase,2025,77.2474
+Figure1A,KPC,2010-2014,35.8217
+Figure1A,KPC,2015-2019,33.974
+Figure1A,KPC,2020-2024,27.5423
+Figure1A,KPC,2025,26.5084
+Figure1A,NDM,2010-2014,5.6772
+Figure1A,NDM,2015-2019,12.5529
+Figure1A,NDM,2020-2024,25.5876
+Figure1A,NDM,2025,46.7167
+Figure1A,OXA-48-like,2010-2014,9.9241
+Figure1A,OXA-48-like,2015-2019,12.9964
+Figure1A,OXA-48-like,2020-2024,13.981
+Figure1A,OXA-48-like,2025,14.6838
+Figure1B,Aerobactin,2010-2014,9.3184
+Figure1B,Aerobactin,2015-2019,20.2092
+Figure1B,Aerobactin,2020-2024,30.9234
+Figure1B,Aerobactin,2025,23.9641
+Figure1B,Ybt + aerobactin + carbapenemase,2010-2014,2.4883
+Figure1B,Ybt + aerobactin + carbapenemase,2015-2019,12.4275
+Figure1B,Ybt + aerobactin + carbapenemase,2020-2024,20.6932
+Figure1B,Ybt + aerobactin + carbapenemase,2025,17.6399
+Figure1C,Genome-level,2010-2014,5.6772
+Figure1C,Genome-level,2015-2019,12.5529
+Figure1C,Genome-level,2020-2024,25.5876
+Figure1C,Genome-level,2025,46.7167
+Figure1C,Equal-weight BioProject mean,2010-2014,6.1878
+Figure1C,Equal-weight BioProject mean,2015-2019,11.8724
+Figure1C,Equal-weight BioProject mean,2020-2024,22.6594
+Figure1C,Equal-weight BioProject mean,2025,30.2928
+Figure1C,Annual dominant projects removed,2010-2014,4.3298
+Figure1C,Annual dominant projects removed,2015-2019,12.5378
+Figure1C,Annual dominant projects removed,2020-2024,25.5162
+Figure1C,Annual dominant projects removed,2025,28.7754
+Figure1D,Genome-level,2010-2014,2.4883
+Figure1D,Genome-level,2015-2019,12.4275
+Figure1D,Genome-level,2020-2024,20.6932
+Figure1D,Genome-level,2025,17.6399
+Figure1D,Equal-weight BioProject mean,2010-2014,4.2463
+Figure1D,Equal-weight BioProject mean,2015-2019,13.1378
+Figure1D,Equal-weight BioProject mean,2020-2024,21.8366
+Figure1D,Equal-weight BioProject mean,2025,17.717
+Figure1D,Annual dominant projects removed,2010-2014,2.874
+Figure1D,Annual dominant projects removed,2015-2019,15.037
+Figure1D,Annual dominant projects removed,2020-2024,23.8833
+Figure1D,Annual dominant projects removed,2025,16.5294

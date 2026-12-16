@@ -1,0 +1,23 @@
+{
+  "status": "EXPORT_COMPLETE",
+  "source_kit_sha256": "347da96e79b8a3488b3e0a88547e3281a28a0497c8ffee3247c21a5765f97fa8",
+  "source_r1h_sha256": "185b6485a4f391c35a8ab2a749d0dbd59dd59c5fec9eba3b8c741b904be45a15",
+  "reference_reader": "Archived restricted-reader CSV, compared against standard PyArrow in reported R1E; not reread here",
+  "cohort_included": 124063,
+  "cohort_excluded": 18,
+  "export_rows": {
+    "cohort_accessions.tsv": 124081,
+    "cohort_metric_counts.csv": 23,
+    "epoch_pooled_counts.csv": 8,
+    "epoch_eligible_project_counts.csv": 874,
+    "sector_pooled_counts.csv": 10,
+    "sector_eligible_project_counts.csv": 867,
+    "lineage_epoch_counts.csv": 40,
+    "lineage_modal_counts.csv": 80,
+    "architecture_year_bounds.csv": 20
+  },
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "pandas": "2.2.3",
+  "numpy": "2.3.5",
+  "scope": "Private review candidate; accession-only manifest separate from grouped statistics. Pooled counts plus eligible groups (>=10); modal labels selected during export. No anonymization or redistribution claim."
+}

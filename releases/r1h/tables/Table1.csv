@@ -1,0 +1,24 @@
+Section,Metric,N,Denominator,Percent,Note
+Cohort,Total genomes,124063,124063,100.0,
+Metadata,Collection year available,112827,124063,90.943,Provisional R1C metadata; not independently validated
+Metadata,One Health sector available,113486,124063,91.474,Provisional R1C metadata; not independently validated
+Metadata,Country available,119836,124063,96.593,Provisional R1C metadata; not independently validated
+Metadata,Host available,112033,124063,90.303,Provisional R1C metadata; not independently validated
+Metadata,Isolation source available,91886,124063,74.064,Provisional R1C metadata; not independently validated
+AMR,Any carbapenemase,71764,124063,57.845,
+AMR,KPC,37869,124063,30.524,
+AMR,NDM,22302,124063,17.976,
+AMR,OXA-48-like,15548,124063,12.532,
+AMR,VIM,1003,124063,0.808,
+AMR,IMP,926,124063,0.746,
+Virulence,Yersiniabactin,70155,124063,56.548,
+Virulence,Aerobactin,28833,124063,23.241,
+Virulence,Colibactin,8613,124063,6.942,
+Virulence,RmpADC,15808,124063,12.742,
+Virulence,rmpA2,22262,124063,17.944,
+Convergence,Aerobactin + carbapenemase,19757,124063,15.925,
+Convergence,Yersiniabactin + aerobactin + carbapenemase,17874,124063,14.407,
+Convergence,Yersiniabactin + colibactin + aerobactin + carbapenemase,681,124063,0.549,
+Metadata,Classified host candidate,108928,124063,87.801,Provisional R1C subset
+Metadata,One Health conservative candidate,113247,124063,91.282,Provisional R1C subset
+Metadata,Country and year candidate,111456,124063,89.838,Provisional R1C subset

@@ -1,0 +1,58 @@
+{
+  "status": "PASS",
+  "tables": [
+    {
+      "table": "Table1.csv",
+      "rows": 23,
+      "columns": 6,
+      "status": "PASS",
+      "scope": "reporting values recalculated from pre-aggregated counts; frozen display labels/order retained"
+    },
+    {
+      "table": "Table2.csv",
+      "rows": 40,
+      "columns": 11,
+      "status": "PASS",
+      "scope": "reporting values recalculated from pre-aggregated counts; frozen display labels/order retained"
+    },
+    {
+      "table": "Table3.csv",
+      "rows": 40,
+      "columns": 24,
+      "status": "PASS",
+      "scope": "reporting values recalculated from pre-aggregated counts; frozen display labels/order retained"
+    },
+    {
+      "table": "Table4.csv",
+      "rows": 20,
+      "columns": 19,
+      "status": "PASS",
+      "scope": "group count and first/last year only; remaining fields carried"
+    },
+    {
+      "table": "Table5.csv",
+      "rows": 60,
+      "columns": 10,
+      "status": "PASS",
+      "scope": "reporting values recalculated from pre-aggregated counts; frozen display labels/order retained"
+    },
+    {
+      "table": "TableS1.csv",
+      "rows": 10,
+      "columns": 21,
+      "status": "PASS",
+      "scope": "reporting values recalculated from pre-aggregated counts; frozen display labels/order retained"
+    }
+  ],
+  "included": 124063,
+  "excluded": 18,
+  "numeric_tolerance_absolute": 1e-09,
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "numpy": "2.3.5",
+  "pandas": "2.2.3",
+  "scope": "Aggregate reporting arithmetic only; project eligibility, dominant-project removal, distinct-project counts and modal labels were calculated in the export, not independently reselected by this wrapper. No genome annotation, metadata validity, Table4 carry-forward, S2\u2013S7 or panel replay verification.",
+  "negative_tests": {
+    "modified_input_rejected": true,
+    "existing_output_rejected": true
+  }
+}

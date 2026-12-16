@@ -1,0 +1,27 @@
+Figure_panel,Series,Points,Status
+Figure1A,Any carbapenemase,4,PASS
+Figure1A,KPC,4,PASS
+Figure1A,NDM,4,PASS
+Figure1A,OXA-48-like,4,PASS
+Figure1B,Aerobactin,4,PASS
+Figure1B,Ybt + aerobactin + carbapenemase,4,PASS
+Figure1C,Genome-level,4,PASS
+Figure1C,Equal-weight BioProject mean,4,PASS
+Figure1C,Annual dominant projects removed,4,PASS
+Figure1D,Genome-level,4,PASS
+Figure1D,Equal-weight BioProject mean,4,PASS
+Figure1D,Annual dominant projects removed,4,PASS
+Figure2A,ST11,4,PASS
+Figure2A,ST147,4,PASS
+Figure2A,ST45,4,PASS
+Figure2A,ST231,4,PASS
+Figure2A,ST395,4,PASS
+Figure2B,ST15,4,PASS
+Figure2B,ST23,4,PASS
+Figure2B,ST307,4,PASS
+Figure2B,ST16,4,PASS
+Figure2B,ST258,4,PASS
+FigureS1A,Any carbapenemase,8,PASS
+FigureS1B,NDM,8,PASS
+FigureS1C,Aerobactin,8,PASS
+FigureS1D,Ybt + aerobactin + carbapenemase,8,PASS

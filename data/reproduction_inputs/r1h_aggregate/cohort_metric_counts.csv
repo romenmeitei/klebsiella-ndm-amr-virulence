@@ -1,0 +1,24 @@
+Metric,Count
+Total genomes,124063
+Collection year available,112827
+One Health sector available,113486
+Country available,119836
+Host available,112033
+Isolation source available,91886
+Classified host candidate,108928
+One Health conservative candidate,113247
+Country and year candidate,111456
+Any carbapenemase,71764
+KPC,37869
+NDM,22302
+OXA-48-like,15548
+VIM,1003
+IMP,926
+Yersiniabactin,70155
+Aerobactin,28833
+Colibactin,8613
+RmpADC,15808
+rmpA2,22262
+Aerobactin + carbapenemase,19757
+Yersiniabactin + aerobactin + carbapenemase,17874
+Yersiniabactin + colibactin + aerobactin + carbapenemase,681

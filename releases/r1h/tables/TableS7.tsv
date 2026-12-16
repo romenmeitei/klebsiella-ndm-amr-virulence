@@ -1,0 +1,5 @@
+Audit	Claim	Decision	Evidence	Manuscript_rule
+R144-N4	top30 architecture BioProject concentration	INTERNAL_NUMERICAL_PASS	30/30 concentration metrics recomputed from frozen project-count table; no independent reconstruction from genome level	Quantitative result usable; literature novelty unverified
+R144-N5-A4	NDM_FG_002 NDM-13 2913bp	SEQUENCE_NOVELTY_REJECTED	Two A4 observations identical 2913bp; seven tested deposited accessions had perfect 2913bp match including MN219406.1	Retain 2/4 branch-member high-confidence architecture replication; no new-sequence claim
+R144-N5-A3	NDM_FG_015 NDM-1 A3 junction	STRUCTURAL_NOVELTY_UNRESOLVED	1780bp flank has public exact hits; no reported full-length 500bp transition match in limited NCBI core nt search	Singleton; report junction difference only, not novel MGE
+R144-N5-A5	NDM_FG_006 NDM-5 A5 IS26	STRUCTURAL_NOVELTY_UNRESOLVED	2464bp exact match to NDM-5 references; four 200bp junctions found separately; 1799bp 0/13 tested exact; 20813bp 0/9 tested exact	Keep provisional, no globally novel architecture/transfer mechanism claim
