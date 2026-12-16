@@ -1,3 +1,9 @@
+# Current release approval record
+
+On 2026-12-16 the lead author supplied the following approvals for the reviewed 83-file snapshot: scientific content approved; coauthor approval confirmed; redistribution rights approved; MIT for eligible original code and CC BY 4.0 for eligible original data and figures approved; public release and archival deposit authorized. These are author-reported approvals, not independent legal verification. License scope is in LICENSE_STATUS.md. The scientific inputs and executable workflows remain unchanged. Historical review language below is retained for provenance and superseded as to authorization. Versioned release and archive DOI remain to be created.
+
+---
+
 # Release review — clean reporting snapshot
 
 Private review only. No Git history, Git configuration, remotes, original workstation scripts/notebooks, private R1E archive, raw genome collection, reviewer workbooks, or nine R1H internal evidence ledgers are included. Original development repository remains separately preserved. The frozen R1H subset includes historical draft captions and release review records for provenance, not final approved claims. This scope deliberately does not expose the 82 historical source files; any required public historical source supplements need separate content and rights review.

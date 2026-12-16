@@ -1,10 +1,10 @@
 # NDM Expansion and AMR–Virulence Convergence in Klebsiella: Insights and Caveats from 124,063 Genomes
 
-**Private clean-snapshot candidate — public release and licenses not approved.**
+**Approved public reporting-level reproducibility resource — version 1.0.0.**
 
-Authors (supplied order): Romen Meitei Lourembam, Nanaocha H. Sharma, Sunil S Thorat, Sarangthem Indira Devi.
+Manuscript authors: Romen Meitei Lourembam, Nanaocha H. Sharma, Sunil S Thorat, Sarangthem Indira Devi.
 
-This candidate is the reporting-level reproduction resource for a repository-derived cohort of 124,063 included assemblies (18 exclusions). It has no inherited Git history. The full historical workflow archive is held separately by the authors; this snapshot is not an end-to-end genome pipeline.
+This repository is the reporting-level reproduction resource for a repository-derived cohort of 124,063 included assemblies (18 exclusions). It has no inherited Git history. The full historical workflow archive is held separately by the authors; this snapshot is not an end-to-end genome pipeline.
 
 ## Reproduce the affected manuscript outputs
 
@@ -27,6 +27,10 @@ Expected: five recalculated tables (Tables 1–3, 5, S1) plus partial Table 4 ve
 - [R1H reporting snapshot](releases/r1h/), with [captions](releases/r1h/CAPTIONS.md), table provenance and checksums.
 - [Aggregate inputs and accession inclusion manifest](data/reproduction_inputs/r1h_aggregate/); [data dictionary](docs/reproducibility/R1H_AGGREGATE_DATA_DICTIONARY.md).
 - [Table reproduction instructions](docs/reproducibility/R1H_AGGREGATE_TABLE_REPRODUCTION.md) and [figure reproduction instructions](docs/reproducibility/R1H_FIGURE_REPRODUCTION.md).
-- [Candidate release scope and required approvals](RELEASE_REVIEW.md), [citation draft](CITATION_DRAFT.md) and [licensing status](LICENSE_STATUS.md).
+- [Release scope and approval record](RELEASE_REVIEW.md), [citation metadata](CITATION.cff), [license scope](LICENSE_STATUS.md) and [release notes](RELEASE_NOTES.md).
 
-The exporter is provided for provenance but needs authorized access to private source archives not bundled here. The project eligibility, dominant-project removal and modal-category selection were calculated during export and are not independently reselected by the aggregate wrapper. Repository sampling and BioProject concentration limit inference; genomic co-detection does not establish phenotype, clinical hypervirulence or direct transmission. Historical implementation and database provenance gaps remain. No public archive DOI, journal publication or unrestricted license is asserted.
+The exporter is provided for provenance but needs authorized access to private source archives not bundled here. The project eligibility, dominant-project removal and modal-category selection were calculated during export and are not independently reselected by the aggregate wrapper. Repository sampling and BioProject concentration limit inference; genomic co-detection does not establish phenotype, clinical hypervirulence or direct transmission. Historical implementation and database provenance gaps remain. No archive DOI or journal publication is asserted until registered.
+
+## Licensing and citation
+
+MIT applies to eligible original code identified in [LICENSE_STATUS.md](LICENSE_STATUS.md); CC BY 4.0 applies to eligible original research data and figures identified there. Third-party materials and other rights are not relicensed. Scientific, coauthor, redistribution and licensing approvals and authorization for public release and archival deposit were supplied on 2026-12-16. Historical frozen files retain their original review-status wording and checksums; current authorization is recorded here and in RELEASE_REVIEW.md. Cite this resource separately from the associated manuscript. An archive DOI will be added only after registration.

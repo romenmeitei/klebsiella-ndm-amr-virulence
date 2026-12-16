@@ -1,3 +1,28 @@
-# License status
+# File-specific licenses
 
-No license is granted by this candidate. Preferred future licensing: MIT for eligible original code; CC BY 4.0 for eligible original research data and figures. File-level ownership, third-party terms, documentation licensing and contributor approval must be established before applying licenses. No public release or archive deposit is authorized by this file.
+Approved by the lead author on 2026-12-16, with reported coauthor and redistribution approval.
+
+## MIT
+
+Eligible original software contributions in the following files are licensed under MIT (see LICENSE-MIT.txt):
+
+- scripts/reproduce_r1h.py
+- scripts/reproduce_r1h_tables_aggregate.py
+- scripts/export_r1h_aggregate_inputs.py
+- releases/r1h/build_r1h.py
+
+## CC BY 4.0
+
+The authors' eligible original research data compilations and figures in the following paths are licensed under Creative Commons Attribution 4.0 International (CC BY 4.0): https://creativecommons.org/licenses/by/4.0/legalcode.en
+
+- data/reproduction_inputs/r1h_aggregate/*.csv and *.tsv
+- releases/r1h/tables/*.csv and *.tsv
+- releases/r1h/figure_source_data/*.csv
+- releases/r1h/figures/*
+- releases/r1h/historical_carry_forward/figures/*
+
+Attribution: Romen Meitei Lourembam, Nanaocha H. Sharma, Sunil S Thorat, Sarangthem Indira Devi. Cite the associated manuscript and the versioned repository/archival resource; identify any modifications.
+
+## Boundaries
+
+Licenses apply only to rights held by the licensors. Public accession identifiers, third-party data and software, dependencies, reference database materials and other pre-existing third-party rights retain their applicable terms. No endorsement or clinical validity is implied. Other documentation and provenance files are supplied for transparency; no separate open license is asserted for those files. This is a mixed-license repository, not a blanket MIT or CC BY license. Retain these scope notices with redistribution.
