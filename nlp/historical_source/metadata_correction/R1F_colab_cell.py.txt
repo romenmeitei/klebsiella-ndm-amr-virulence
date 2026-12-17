@@ -1,0 +1,629 @@
+# ============================================================
+# GLOBAL_AMR
+# PHASE 5G-R1F — CONSERVATIVE METADATA DISPOSITION
+# VERSION 1.0
+# ============================================================
+
+from pathlib import Path
+from datetime import datetime, timezone
+import pandas as pd
+import hashlib
+import json
+import sys
+
+ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology/"
+    "Phase5G_R1_Corrected_Metadata"
+)
+
+R1A = ROOT / "R1A"
+R1B = ROOT / "R1B"
+R1C = ROOT / "R1C"
+OUT = ROOT / "R1F"
+
+assert not OUT.exists(), f"Output already exists: {OUT}"
+
+print("=== PHASE 5G-R1F START ===")
+
+
+# ============================================================
+# 1. VERIFY UPSTREAM PROVENANCE
+# ============================================================
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+        for block in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+            h.update(block)
+
+    return h.hexdigest()
+
+
+sources = [
+    (R1A, "07_R1A_SHA256_Manifest.csv"),
+    (R1B, "09_R1B_SHA256_Manifest.csv"),
+    (R1C, "08_R1C_SHA256_Manifest.csv")
+]
+
+verified = []
+
+for directory, manifest_name in sources:
+
+    manifest_path = directory / manifest_name
+
+    manifest = pd.read_csv(
+        manifest_path, dtype=str
+    )
+
+    for row in manifest.itertuples(index=False):
+
+        path = directory / row.File
+
+        assert path.is_file(), path
+
+        assert path.stat().st_size == int(
+            row.Size_Bytes
+        ), path
+
+        assert sha256(path) == row.SHA256, path
+
+    verified.append({
+        "Stage": directory.name,
+        "Files_Verified": len(manifest),
+        "Manifest_SHA256": sha256(manifest_path)
+    })
+
+    print(
+        directory.name,
+        "checksums:",
+        len(manifest),
+        "PASS"
+    )
+
+
+# ============================================================
+# 2. LOAD RECONCILED ANALYTICAL COHORT
+# ============================================================
+
+source = (
+    R1C /
+    "01_R1C_Analytical_Metadata_Candidate.parquet"
+)
+
+df = pd.read_parquet(source)
+
+assert len(df) == 124063
+assert df["Assembly_Accession"].notna().all()
+assert df["Assembly_Accession"].is_unique
+assert df["Genome_ID"].is_unique
+
+original_ids = set(df["Assembly_Accession"])
+
+print("\nAnalytical cohort:", len(df))
+
+
+# ============================================================
+# 3. RECORD FIELD-SPECIFIC DISPOSITIONS
+# ============================================================
+
+id_columns = [
+    "Genome_ID",
+    "Assembly_Accession",
+    "BioSample_Accession",
+    "BioProject_Accession"
+]
+
+ledgers = []
+
+
+def add_disposition(
+    mask,
+    field,
+    raw_column,
+    historical_column,
+    revised_column,
+    reason,
+    disposition
+):
+
+    q = df.loc[
+        mask.fillna(False),
+        id_columns
+    ].copy()
+
+    q["Metadata_Field"] = field
+
+    q["Repository_Value"] = (
+        df.loc[mask.fillna(False), raw_column]
+        .astype("string")
+    )
+
+    q["Historical_Analytical_Value"] = (
+        df.loc[mask.fillna(False), historical_column]
+        .astype("string")
+    )
+
+    q["Revised_Analytical_Value"] = (
+        df.loc[mask.fillna(False), revised_column]
+        .astype("string")
+    )
+
+    q["Reason"] = reason
+
+    q["Disposition"] = disposition
+
+    q["Independent_Biological_Validation"] = False
+
+    ledgers.append(q)
+
+
+# A. Unmapped geographical values
+
+country_mask = df[
+    "Country_Mapping_Status"
+].eq("Unmapped_requires_review")
+
+add_disposition(
+    country_mask,
+    "Country",
+    "Geographic_Location_Raw",
+    "Phase9D_Country",
+    "Country_ISO3_R1C",
+    "Unmapped_geographical_label",
+    "PRESERVE_RAW_EXCLUDE_COUNTRY_ANALYSIS"
+)
+
+
+# B. Sector-host inconsistencies
+
+sector_mask = df[
+    "Sector_Host_Review_Flag"
+].fillna(False)
+
+add_disposition(
+    sector_mask,
+    "One_Health_Sector",
+    "Host_R1A",
+    "Phase9D_One_Health_Sector",
+    "One_Health_Sector_Conservative_R1C",
+    "Potential_host_sector_inconsistency",
+    "EXCLUDE_CONSERVATIVE_SECTOR_ANALYSIS"
+)
+
+
+# C. Historical single-year records
+
+historical_mask = df[
+    "Historical_Date_Review"
+].fillna(False)
+
+add_disposition(
+    historical_mask,
+    "Collection_Year",
+    "Collection_Date_Raw",
+    "Phase9D_Collection_Year",
+    "Collection_Year_R1C",
+    "Historical_single_year_requires_review",
+    "RETAIN_CANDIDATE_EXCLUDE_STRICT_SENSITIVITY"
+)
+
+
+# D. Identifier-like isolation sources
+
+source_mask = df[
+    "Source_Identifier_Like"
+].fillna(False)
+
+add_disposition(
+    source_mask,
+    "Isolation_Source",
+    "Isolation_Source_R1A",
+    "Phase9D_Isolation_Source",
+    "Isolation_Source_R1C",
+    "Identifier_like_or_placeholder",
+    "PRESERVE_RAW_MASK_ANALYTICAL_VALUE"
+)
+
+
+# E. Removed collection-year assignments
+
+old_year = pd.to_numeric(
+    df["Phase9D_Collection_Year"],
+    errors="coerce"
+)
+
+new_year = df["Collection_Year_R1C"]
+
+removed_year_mask = (
+    old_year.notna()
+    & new_year.isna()
+)
+
+add_disposition(
+    removed_year_mask,
+    "Collection_Year",
+    "Collection_Date_Raw",
+    "Phase9D_Collection_Year",
+    "Collection_Year_R1C",
+    "Original_year_not_retained",
+    "EXCLUDE_SINGLE_YEAR_ANALYSIS"
+)
+
+dispositions = pd.concat(
+    ledgers,
+    ignore_index=True
+)
+
+print("\n=== METADATA DISPOSITION SUMMARY ===")
+
+disposition_summary = (
+    dispositions.groupby(
+        ["Metadata_Field", "Reason", "Disposition"],
+        dropna=False
+    )
+    .size()
+    .rename("Field_Records")
+    .reset_index()
+)
+
+print(disposition_summary.to_string(index=False))
+
+print(
+    "\nTotal field-level dispositions:",
+    len(dispositions)
+)
+
+print(
+    "Distinct affected assemblies:",
+    dispositions["Assembly_Accession"].nunique()
+)
+
+
+# ============================================================
+# 4. SUPPLEMENTARY EVIDENCE DISPOSITION
+# ============================================================
+
+supplementary = pd.read_csv(
+    R1A /
+    "02_R1A_Supplementary_Review_Queue.csv",
+    dtype=str,
+    keep_default_na=False
+)
+
+assert len(supplementary) == 3207
+
+supplementary["Included_Analytical_Cohort"] = (
+    supplementary["Assembly_Accession"]
+    .isin(original_ids)
+)
+
+supplementary["R1F_Disposition"] = (
+    "QUARANTINED_NOT_AUTOMATICALLY_INTEGRATED"
+)
+
+supplementary["Adjudication_Status"] = (
+    "NOT_INDEPENDENTLY_VALIDATED"
+)
+
+supplementary_summary = (
+    supplementary.groupby(
+        [
+            "Metadata_Field",
+            "Review_Reason",
+            "Included_Analytical_Cohort"
+        ],
+        dropna=False
+    )
+    .size()
+    .rename("Field_Records")
+    .reset_index()
+)
+
+print("\n=== SUPPLEMENTARY EVIDENCE DISPOSITION ===")
+
+print(
+    supplementary_summary
+    .to_string(index=False)
+)
+
+
+# ============================================================
+# 5. DECLARE ANALYSIS-SPECIFIC RELEASE POLICY
+# ============================================================
+
+analysis_policy = [
+
+    {
+        "Analysis": "General_genomics",
+        "Eligibility_Field":
+            "Candidate_General_Genomics",
+        "Metadata_Field":
+            "Assembly_Accession",
+        "Policy":
+            "Preserve frozen analytical cohort"
+    },
+
+    {
+        "Analysis": "Geographic",
+        "Eligibility_Field":
+            "Candidate_Geographic",
+        "Metadata_Field":
+            "Country_ISO3_R1C",
+        "Policy":
+            "Repository-derived normalized country"
+    },
+
+    {
+        "Analysis": "Temporal",
+        "Eligibility_Field":
+            "Candidate_Temporal",
+        "Metadata_Field":
+            "Collection_Year_R1C",
+        "Policy":
+            "Retain precision-aware candidate years"
+    },
+
+    {
+        "Analysis": "Temporal_strict_sensitivity",
+        "Eligibility_Field":
+            "Candidate_Temporal_Without_Historical_Flags",
+        "Metadata_Field":
+            "Collection_Year_R1C",
+        "Policy":
+            "Exclude flagged historical years"
+    },
+
+    {
+        "Analysis": "Spatiotemporal",
+        "Eligibility_Field":
+            "Candidate_Spatiotemporal",
+        "Metadata_Field":
+            "Country_ISO3_R1C;Collection_Year_R1C",
+        "Policy":
+            "Require normalized country and candidate year"
+    },
+
+    {
+        "Analysis": "Host",
+        "Eligibility_Field":
+            "Candidate_Host",
+        "Metadata_Field":
+            "Host_Category_R1C",
+        "Policy":
+            "Existing host categories; semantic limitations retained"
+    },
+
+    {
+        "Analysis": "Isolation_source",
+        "Eligibility_Field":
+            "Candidate_Isolation_Source",
+        "Metadata_Field":
+            "Isolation_Source_R1C",
+        "Policy":
+            "Exclude identifier-like source values"
+    },
+
+    {
+        "Analysis": "One_Health_primary_conservative",
+        "Eligibility_Field":
+            "Candidate_OneHealth_Conservative",
+        "Metadata_Field":
+            "One_Health_Sector_Conservative_R1C",
+        "Policy":
+            "Exclude flagged host-sector assignments"
+    },
+
+    {
+        "Analysis": "One_Health_historical_sensitivity",
+        "Eligibility_Field":
+            "Candidate_OneHealth",
+        "Metadata_Field":
+            "One_Health_Sector_R1C",
+        "Policy":
+            "Preserve inherited sector classification"
+    },
+
+    {
+        "Analysis": "Country_year_sector",
+        "Eligibility_Field":
+            "Candidate_Country_Year_OneHealth",
+        "Metadata_Field":
+            "Country;Year;Conservative_sector",
+        "Policy":
+            "Require all three candidate fields"
+    }
+
+]
+
+policy = pd.DataFrame(analysis_policy)
+
+policy["Genome_N"] = policy[
+    "Eligibility_Field"
+].map(
+    lambda column: int(df[column].sum())
+)
+
+policy["Denominator"] = len(df)
+
+policy["Percent"] = (
+    100 * policy["Genome_N"]
+    / policy["Denominator"]
+).round(4)
+
+print("\n=== PROPOSED ANALYTICAL RELEASE POLICY ===")
+
+print(
+    policy[
+        ["Analysis", "Genome_N", "Percent"]
+    ].to_string(index=False)
+)
+
+
+# ============================================================
+# 6. VERIFY EXPECTED COUNTS
+# ============================================================
+
+expected = {
+
+    "Candidate_General_Genomics": 124063,
+
+    "Candidate_Geographic": 119836,
+
+    "Candidate_Temporal": 112827,
+
+    "Candidate_Temporal_Without_Historical_Flags":
+        112818,
+
+    "Candidate_Spatiotemporal": 111456,
+
+    "Candidate_Host": 108928,
+
+    "Candidate_Isolation_Source": 91886,
+
+    "Candidate_OneHealth": 113486,
+
+    "Candidate_OneHealth_Conservative": 113247,
+
+    "Candidate_Country_Year_OneHealth": 104513
+
+}
+
+for field, n in expected.items():
+
+    assert int(df[field].sum()) == n, field
+
+    print("PASS:", field, n)
+
+assert int(country_mask.sum()) == 78
+assert int(sector_mask.sum()) == 239
+assert int(historical_mask.sum()) == 9
+assert int(removed_year_mask.sum()) == 1485
+
+assert set(df["Assembly_Accession"]) == original_ids
+
+print("\n=== ALL ANALYTICAL COUNT CHECKS PASS ===")
+
+
+# ============================================================
+# 7. EXPORT VERSIONED POLICY AND DECISION RECORDS
+# ============================================================
+
+OUT.mkdir(parents=True, exist_ok=False)
+
+dispositions.to_csv(
+    OUT / "01_R1F_Metadata_Disposition_Ledger.csv",
+    index=False
+)
+
+disposition_summary.to_csv(
+    OUT / "02_R1F_Disposition_Summary.csv",
+    index=False
+)
+
+supplementary.to_csv(
+    OUT / "03_R1F_Quarantined_Supplementary_Evidence.csv",
+    index=False
+)
+
+supplementary_summary.to_csv(
+    OUT / "04_R1F_Supplementary_Disposition_Summary.csv",
+    index=False
+)
+
+policy.to_csv(
+    OUT / "05_R1F_Analytical_Release_Policy.csv",
+    index=False
+)
+
+pd.DataFrame(verified).to_csv(
+    OUT / "06_R1F_Upstream_Provenance.csv",
+    index=False
+)
+
+log = {
+
+    "phase": "Phase5G_R1F",
+
+    "version": "1.0",
+
+    "timestamp_utc":
+        datetime.now(timezone.utc).isoformat(),
+
+    "python": sys.version.split()[0],
+
+    "pandas": pd.__version__,
+
+    "analytical_records": len(df),
+
+    "source_metadata_sha256": sha256(source),
+
+    "disposition_field_records": len(dispositions),
+
+    "supplementary_field_records": len(supplementary),
+
+    "unmapped_country_records": int(country_mask.sum()),
+
+    "sector_host_flags": int(sector_mask.sum()),
+
+    "historical_date_flags": int(historical_mask.sum()),
+
+    "source_identifier_flags": int(source_mask.sum()),
+
+    "removed_year_assignments":
+        int(removed_year_mask.sum()),
+
+    "analytical_count_checks": "PASS",
+
+    "analytical_values_changed": False,
+
+    "automatic_supplementary_integration": False,
+
+    "biological_semantic_validation_complete": False,
+
+    "original_files_modified": False,
+
+    "publication_freeze": False,
+
+    "release_status":
+        "CONSERVATIVE_POLICY_CANDIDATE"
+
+}
+
+(OUT / "07_R1F_Run_Log.json").write_text(
+    json.dumps(log, indent=2),
+    encoding="utf-8"
+)
+
+output_manifest = pd.DataFrame([
+
+    {
+        "File": path.name,
+        "Size_Bytes": path.stat().st_size,
+        "SHA256": sha256(path)
+    }
+
+    for path in sorted(OUT.iterdir())
+
+    if path.is_file()
+
+])
+
+output_manifest.to_csv(
+    OUT / "08_R1F_SHA256_Manifest.csv",
+    index=False
+)
+
+print("\n=== OUTPUT FILES ===")
+
+print(output_manifest.to_string(index=False))
+
+print("\n=== PHASE 5G-R1F COMPLETE ===")
+
+print(json.dumps(log, indent=2))
+
+print("\nOutput directory:", OUT)

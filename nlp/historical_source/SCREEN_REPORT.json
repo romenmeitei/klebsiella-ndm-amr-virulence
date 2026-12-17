@@ -1,0 +1,180 @@
+{
+  "status": "PASS_SOURCE_INTEGRITY_AND_LIMITED_PATTERN_SCREEN",
+  "source_archive_sha256": "596abadabaab3ec4a6876efc790189de6492736a3e8b94854e8f1a206f0f13ee",
+  "source_manifest_entries_verified": 30,
+  "notebook_references": 11,
+  "notebook_cells": 442,
+  "notebook_code_cells": 319,
+  "metadata_correction_source_cells": 4,
+  "diagnostic_identifier_substitutions": 2,
+  "notebook_execution_outputs_included": 0,
+  "source_reexecution_performed": false,
+  "findings": [
+    {
+      "file": "nlp/historical_source/notebooks/Phase_03A.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 1,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_03B.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 1,
+      "colab_path": 1,
+      "deletion_pattern": 1
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_03C.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 1,
+      "colab_path": 2,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_04.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 1,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05B.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05C.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05C1.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05D.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05E.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 2,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05F.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 2,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/notebooks/Phase_05G.ipynb.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 3,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/metadata_correction/R1A_colab_cell.py.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/metadata_correction/R1B_colab_cell.py.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/metadata_correction/R1C_colab_cell.py.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    },
+    {
+      "file": "nlp/historical_source/metadata_correction/R1F_colab_cell.py.txt",
+      "private_key": 0,
+      "token_pattern": 0,
+      "credential_url": 0,
+      "literal_secret_assignment": 0,
+      "standard_accession_literal": 0,
+      "email": 0,
+      "colab_path": 1,
+      "deletion_pattern": 0
+    }
+  ],
+  "scope": "Selected source-only historical references; pattern screen is not content, privacy, rights, or execution clearance."
+}

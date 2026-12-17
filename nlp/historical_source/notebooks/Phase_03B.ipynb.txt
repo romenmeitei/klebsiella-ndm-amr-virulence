@@ -1,0 +1,1668 @@
+HISTORICAL SOURCE REFERENCE — Phase 03B
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/03_publication_metadata/notebooks/03B_Supplementary_Table_Mining_and_Sample_Level_Reconstruction_AWS_CORRECTED.ipynb
+Original staged SHA-256: 2083e152474aba764caac98506bcb71535d55296f8fdcdb0bc42edb4e4c336c9
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 3B: Supplementary-Table Mining and Sample-Level Metadata Reconstruction
+
+## Corrected PMC AWS Open Data edition
+
+This notebook uses the updated PMC Article Dataset structure on AWS rather than the obsolete legacy OA TAR-package URLs.
+
+It performs:
+
+1. linkage of Phase 3A publications to PMCIDs;
+2. discovery of the latest article version in the public `pmc-oa-opendata` S3 bucket;
+3. retrieval of article-version JSON metadata;
+4. download of media and supplementary objects through public HTTPS URLs;
+5. inventory of downloaded files;
+6. parsing of Excel, CSV, TSV, TXT, ODS and DOCX tables;
+7. exact Assembly, BioSample, BioProject and SRA identifier detection;
+8. conservative sample-to-genome matching;
+9. sample-level metadata evidence-ledger construction;
+10. conflict detection and validation exports.
+
+Only exact Assembly and BioSample matches are accepted automatically. BioProject-only and unresolved SRA matches remain validation candidates.
+
+=== CELL 1 (markdown) ===
+## 1. Mount Google Drive and install dependencies
+
+=== CELL 2 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+=== CELL 3 (code) ===
+!pip -q install pandas==2.2.2 requests==2.32.4 lxml beautifulsoup4 openpyxl pyarrow tqdm python-docx xlrd odfpy
+
+=== CELL 4 (markdown) ===
+## 2. Imports, paths and configuration
+
+=== CELL 5 (code) ===
+from pathlib import Path
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+import os
+import re
+import json
+import time
+import hashlib
+import warnings
+
+import pandas as pd
+import numpy as np
+import requests
+from tqdm.auto import tqdm
+from lxml import etree
+from docx import Document
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+ROOT = Path("/content/drive/MyDrive/Klebsiella_Global_Genomics")
+VALIDATION_DIR = ROOT / "03_Validation"
+PUBLICATION_DIR = ROOT / "02_Publications"
+
+AWS_MEDIA_DIR = PUBLICATION_DIR / "aws_article_media"
+AWS_METADATA_CACHE = PUBLICATION_DIR / "aws_metadata_cache"
+TABLE_DIR = PUBLICATION_DIR / "supplementary_normalized_tables"
+FINAL_DIR = ROOT / "14_Final_Database"
+
+for folder in [
+    VALIDATION_DIR,
+    PUBLICATION_DIR,
+    AWS_MEDIA_DIR,
+    AWS_METADATA_CACHE,
+    TABLE_DIR,
+    FINAL_DIR,
+]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+CONFIG = {
+    "tool": "Klebsiella_Global_Genomics_Phase3B_AWS",
+    "email": "replace-with-contact@example.invalid",
+    "request_timeout_seconds": 120,
+    "max_retries": 5,
+    "request_sleep_seconds": 0.20,
+    "max_articles": None,
+    "max_file_size_mb": 250,
+    "max_excel_sheets_per_file": 100,
+    "max_rows_per_table": 2_000_000,
+    "checkpoint_every": 20,
+    "auto_accept_exact_assembly": True,
+    "auto_accept_exact_biosample": True,
+}
+
+print("Project root:", ROOT)
+print("AWS media directory:", AWS_MEDIA_DIR)
+
+=== CELL 6 (markdown) ===
+## 3. Locate and load Phase 2A and Phase 3A inputs
+
+=== CELL 7 (code) ===
+def locate_first(candidates, search_root=None):
+    for path in candidates:
+        if path.exists():
+            return path
+    if search_root is not None:
+        found = []
+        for path in candidates:
+            found.extend(search_root.rglob(path.name))
+        if found:
+            return sorted(set(found), key=lambda p: (0 if p.suffix.lower()==".parquet" else 1, str(p)))[0]
+    return None
+
+def read_table(path):
+    return pd.read_parquet(path) if path.suffix.lower()==".parquet" else pd.read_csv(path, low_memory=False)
+
+CORE_INPUT = locate_first([
+    VALIDATION_DIR/"Core_Eligible_Preliminary.parquet",
+    VALIDATION_DIR/"Core_Eligible_Preliminary.csv",
+    ROOT/"Core_Eligible_Preliminary.parquet",
+    ROOT/"Core_Eligible_Preliminary.csv",
+], ROOT)
+PUBMED_INPUT = locate_first([
+    PUBLICATION_DIR/"PubMed_Article_Metadata.parquet",
+    PUBLICATION_DIR/"PubMed_Article_Metadata.csv",
+], ROOT)
+LINK_INPUT = locate_first([
+    PUBLICATION_DIR/"BioProject_PubMed_Validated_Candidate_Links.csv",
+    PUBLICATION_DIR/"BioProject_PubMed_Validated_Candidate_Links.parquet",
+], ROOT)
+
+for label, path in {"Core":CORE_INPUT,"PubMed":PUBMED_INPUT,"Links":LINK_INPUT}.items():
+    print(label, path)
+    if path is None or not path.exists():
+        raise FileNotFoundError(f"Missing required input: {label}")
+
+core = read_table(CORE_INPUT)
+pubmed = read_table(PUBMED_INPUT)
+links = read_table(LINK_INPUT)
+
+required = ["Genome_ID","Assembly_Accession","BioSample_Accession","BioProject_Accession"]
+missing = [c for c in required if c not in core.columns]
+if missing:
+    raise ValueError(f"Core cohort missing columns: {missing}")
+if not {"PMID","PMCID"}.issubset(pubmed.columns):
+    raise ValueError("PubMed metadata must contain PMID and PMCID")
+if not {"PMID","BioProject_Accession"}.issubset(links.columns):
+    raise ValueError("Validated links table missing PMID or BioProject_Accession")
+
+for c in required:
+    core[c] = core[c].astype("string").str.strip()
+pubmed["PMID"] = pubmed["PMID"].astype("string").str.replace(r"\.0$","",regex=True)
+pubmed["PMCID"] = pubmed["PMCID"].astype("string").str.strip().str.upper().replace({"<NA>":pd.NA,"NAN":pd.NA,"NONE":pd.NA})
+links["PMID"] = links["PMID"].astype("string").str.replace(r"\.0$","",regex=True)
+
+article_index = links.merge(pubmed[[c for c in ["PMID","PMCID","DOI","Title","Journal","Publication_Year"] if c in pubmed.columns]], on="PMID", how="left")
+article_index = article_index.loc[article_index["PMCID"].notna()].drop_duplicates(["BioProject_Accession","PMID","PMCID"])
+unique_articles = article_index[[c for c in ["PMID","PMCID","DOI","Title","Journal","Publication_Year"] if c in article_index.columns]].drop_duplicates("PMCID").reset_index(drop=True)
+if CONFIG["max_articles"] is not None:
+    unique_articles = unique_articles.head(CONFIG["max_articles"])
+print("Core genomes:", len(core))
+print("Linked PMCID articles:", len(unique_articles))
+
+=== CELL 8 (markdown) ===
+## 4. Identifier normalization and exact lookups
+
+=== CELL 9 (code) ===
+ASSEMBLY_RE = re.compile(r"\bGC[AF]_\d{6,}(?:\.\d+)?\b", re.I)
+BIOSAMPLE_RE = re.compile(r"\b(?:SAMN\d+|SAMEA\d+|SAMD\d+|SAMEG\d+|SAMC\d+|SAMS\d+|SAMX\d+)\b", re.I)
+BIOPROJECT_RE = re.compile(r"\b(?:PRJNA\d+|PRJEB\d+|PRJDB\d+|PRJEA\d+|PRJDA\d+)\b", re.I)
+SRA_RE = re.compile(r"\b(?:SRR\d+|ERR\d+|DRR\d+|SRX\d+|ERX\d+|DRX\d+|SRS\d+|ERS\d+|DRS\d+)\b", re.I)
+
+def norm(v):
+    if v is None or pd.isna(v): return None
+    v=str(v).strip().upper()
+    return None if v in {"","NAN","NONE","NULL","<NA>"} else v
+
+def norm_assembly(v):
+    v=norm(v)
+    return re.sub(r"\.\d+$","",v) if v else None
+
+core["Assembly_Normalized"] = core["Assembly_Accession"].map(norm_assembly)
+core["BioSample_Normalized"] = core["BioSample_Accession"].map(norm)
+core["BioProject_Normalized"] = core["BioProject_Accession"].map(norm)
+assembly_lookup = core.dropna(subset=["Assembly_Normalized"]).groupby("Assembly_Normalized")["Genome_ID"].apply(lambda x: sorted(set(x.astype(str)))).to_dict()
+biosample_lookup = core.dropna(subset=["BioSample_Normalized"]).groupby("BioSample_Normalized")["Genome_ID"].apply(lambda x: sorted(set(x.astype(str)))).to_dict()
+bioproject_lookup = core.dropna(subset=["BioProject_Normalized"]).groupby("BioProject_Normalized")["Genome_ID"].apply(lambda x: sorted(set(x.astype(str)))).to_dict()
+print(len(assembly_lookup), len(biosample_lookup), len(bioproject_lookup))
+
+=== CELL 10 (markdown) ===
+## 5. PMC AWS Open Data discovery
+
+PMC now distributes article datasets through the public `pmc-oa-opendata` S3 bucket using article-version directories such as:
+
+`PMC10009416.1/`
+
+Each article-version JSON object provides:
+
+- license code;
+- XML URL;
+- PDF URL;
+- text URL;
+- media and supplementary-data URLs.
+
+No AWS account or login is required.
+
+=== CELL 11 (code) ===
+AWS_BUCKET_HTTPS = "https://pmc-oa-opendata.s3.amazonaws.com"
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": f"{CONFIG['tool']} ({CONFIG['email']})"
+})
+
+def request_with_retries(url, params=None, stream=False):
+    last_error = None
+
+    for attempt in range(1, CONFIG["max_retries"] + 1):
+        try:
+            response = session.get(
+                url,
+                params=params,
+                timeout=CONFIG["request_timeout_seconds"],
+                stream=stream,
+            )
+
+            if response.status_code == 429:
+                time.sleep(min(60, 2 ** attempt))
+                continue
+
+            response.raise_for_status()
+            time.sleep(CONFIG["request_sleep_seconds"])
+            return response
+
+        except Exception as exc:
+            last_error = exc
+            time.sleep(min(60, 2 ** attempt))
+
+    raise RuntimeError(
+        f"Request failed after {CONFIG['max_retries']} attempts: "
+        f"{url}; {last_error}"
+    )
+
+
+def list_s3_keys(prefix):
+    response = request_with_retries(
+        AWS_BUCKET_HTTPS,
+        params={
+            "list-type": "2",
+            "prefix": prefix,
+            "max-keys": 1000,
+        },
+    )
+
+    root = etree.fromstring(response.content)
+    namespace = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+
+    return root.xpath(
+        ".//s3:Contents/s3:Key/text()",
+        namespaces=namespace,
+    )
+
+
+def discover_latest_article_version(pmcid):
+    pmcid = str(pmcid).strip().upper()
+    keys = list_s3_keys(f"{pmcid}.")
+
+    pattern = re.compile(
+        rf"^{re.escape(pmcid)}\.(\d+)/"
+    )
+
+    versions = set()
+
+    for key in keys:
+        match = pattern.match(key)
+        if match:
+            versions.add(int(match.group(1)))
+
+    if not versions:
+        return None
+
+    latest_version = max(versions)
+    return f"{pmcid}.{latest_version}"
+
+
+def load_article_metadata(pmcid):
+    cache_file = AWS_METADATA_CACHE / f"{pmcid}.json"
+
+    if cache_file.exists() and cache_file.stat().st_size > 0:
+        return json.loads(
+            cache_file.read_text(encoding="utf-8")
+        )
+
+    article_version = discover_latest_article_version(pmcid)
+
+    if article_version is None:
+        raise RuntimeError(
+            f"No current AWS article-version directory found for {pmcid}"
+        )
+
+    candidate_urls = [
+        f"{AWS_BUCKET_HTTPS}/metadata/{article_version}.json",
+        f"{AWS_BUCKET_HTTPS}/{article_version}/{article_version}.json",
+    ]
+
+    last_error = None
+
+    for url in candidate_urls:
+        try:
+            response = request_with_retries(url)
+            metadata = response.json()
+
+            cache_file.write_text(
+                json.dumps(metadata, indent=2),
+                encoding="utf-8",
+            )
+
+            return metadata
+
+        except Exception as exc:
+            last_error = exc
+
+    raise RuntimeError(
+        f"Metadata JSON could not be retrieved for {pmcid}: {last_error}"
+    )
+
+
+AWS_INDEX_CHECKPOINT = (
+    PUBLICATION_DIR /
+    "PMC_AWS_Article_Metadata_Index_checkpoint.csv"
+)
+
+if AWS_INDEX_CHECKPOINT.exists():
+    aws_index = pd.read_csv(
+        AWS_INDEX_CHECKPOINT,
+        dtype="string",
+    )
+    completed_pmcids = set(
+        aws_index["PMCID"].dropna().astype(str)
+    )
+else:
+    aws_index = pd.DataFrame()
+    completed_pmcids = set()
+
+pending_pmcids = [
+    pmcid
+    for pmcid in unique_articles["PMCID"].astype(str)
+    if pmcid not in completed_pmcids
+]
+
+index_rows = []
+
+for i, pmcid in enumerate(
+    tqdm(
+        pending_pmcids,
+        desc="PMC AWS metadata discovery",
+    ),
+    start=1,
+):
+    try:
+        metadata = load_article_metadata(pmcid)
+        media_urls = metadata.get("media_urls") or []
+
+        index_rows.append({
+            "PMCID": pmcid,
+            "Article_Version": metadata.get("version"),
+            "PMID": metadata.get("pmid"),
+            "DOI": metadata.get("doi"),
+            "Title": metadata.get("title"),
+            "Citation": metadata.get("citation"),
+            "Is_PMC_Open_Access": metadata.get("is_pmc_openaccess"),
+            "Is_Manuscript": metadata.get("is_manuscript"),
+            "Is_Retracted": metadata.get("is_retracted"),
+            "License_Code": metadata.get("license_code"),
+            "XML_URL": metadata.get("xml_url"),
+            "PDF_URL": metadata.get("pdf_url"),
+            "Text_URL": metadata.get("text_url"),
+            "Media_URL_Count": len(media_urls),
+            "AWS_Status": "available",
+            "Error": None,
+        })
+
+    except Exception as exc:
+        index_rows.append({
+            "PMCID": pmcid,
+            "Article_Version": None,
+            "PMID": None,
+            "DOI": None,
+            "Title": None,
+            "Citation": None,
+            "Is_PMC_Open_Access": None,
+            "Is_Manuscript": None,
+            "Is_Retracted": None,
+            "License_Code": None,
+            "XML_URL": None,
+            "PDF_URL": None,
+            "Text_URL": None,
+            "Media_URL_Count": 0,
+            "AWS_Status": f"error:{type(exc).__name__}",
+            "Error": str(exc)[:1000],
+        })
+
+    if i % CONFIG["checkpoint_every"] == 0:
+        aws_index = pd.concat(
+            [aws_index, pd.DataFrame(index_rows)],
+            ignore_index=True,
+        )
+        aws_index.to_csv(
+            AWS_INDEX_CHECKPOINT,
+            index=False,
+        )
+        index_rows = []
+
+if index_rows:
+    aws_index = pd.concat(
+        [aws_index, pd.DataFrame(index_rows)],
+        ignore_index=True,
+    )
+
+aws_index = (
+    aws_index
+    .drop_duplicates("PMCID", keep="last")
+    .reset_index(drop=True)
+)
+
+aws_index.to_csv(
+    AWS_INDEX_CHECKPOINT,
+    index=False,
+)
+
+# Compatibility alias used by later export cells
+oa_index = aws_index.copy()
+oa_index["OA_Status"] = np.where(
+    oa_index["AWS_Status"].eq("available"),
+    "available",
+    oa_index["AWS_Status"],
+)
+oa_index["OA_Available"] = oa_index["AWS_Status"].eq("available")
+oa_index["License"] = oa_index["License_Code"]
+oa_index["Package_URL"] = pd.NA
+
+display(
+    aws_index["AWS_Status"]
+    .value_counts(dropna=False)
+    .to_frame()
+)
+
+=== CELL 12 (markdown) ===
+## 6. Download media and supplementary objects from PMC AWS
+
+The JSON `media_urls` field contains images and supplementary data files. Each object is downloaded individually through HTTPS. Existing files are reused, and all failures are checkpointed.
+
+=== CELL 13 (code) ===
+def s3_to_https(url):
+    if url is None or pd.isna(url):
+        return None
+
+    url = str(url).strip()
+
+    if url.startswith("s3://pmc-oa-opendata/"):
+        return url.replace(
+            "s3://pmc-oa-opendata/",
+            f"{AWS_BUCKET_HTTPS}/",
+            1,
+        )
+
+    return url
+
+
+def safe_filename_from_url(url):
+    parsed = urlparse(str(url))
+    filename = Path(parsed.path).name
+
+    if filename:
+        return filename
+
+    digest = hashlib.sha256(
+        str(url).encode("utf-8")
+    ).hexdigest()[:16]
+
+    return f"object_{digest}"
+
+
+def download_public_object(url, output_path, max_mb):
+    url = s3_to_https(url)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_path.exists() and output_path.stat().st_size > 0:
+        return "cached"
+
+    response = request_with_retries(
+        url,
+        stream=True,
+    )
+
+    expected = int(
+        response.headers.get("content-length", 0)
+    )
+
+    if expected and expected > max_mb * 1024**2:
+        raise RuntimeError(
+            f"Remote object exceeds {max_mb} MB: "
+            f"{expected / 1024**2:.2f} MB"
+        )
+
+    temporary_path = output_path.with_suffix(
+        output_path.suffix + ".part"
+    )
+
+    downloaded = 0
+
+    try:
+        with temporary_path.open("wb") as handle:
+            for chunk in response.iter_content(
+                chunk_size=1024 * 1024
+            ):
+                if not chunk:
+                    continue
+
+                downloaded += len(chunk)
+
+                if downloaded > max_mb * 1024**2:
+                    raise RuntimeError(
+                        f"Download exceeded {max_mb} MB limit"
+                    )
+
+                handle.write(chunk)
+
+        temporary_path.replace(output_path)
+
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+    return "downloaded"
+
+
+AWS_DOWNLOAD_CHECKPOINT = (
+    PUBLICATION_DIR /
+    "PMC_AWS_Media_Download_Log_checkpoint.csv"
+)
+
+if AWS_DOWNLOAD_CHECKPOINT.exists():
+    package_log = pd.read_csv(
+        AWS_DOWNLOAD_CHECKPOINT,
+        dtype="string",
+    )
+
+    completed_objects = set(
+        package_log.loc[
+            package_log["Download_Status"].isin(
+                ["downloaded", "cached"]
+            ),
+            ["PMCID", "Object_URL"],
+        ]
+        .fillna("")
+        .astype(str)
+        .agg("|".join, axis=1)
+    )
+else:
+    package_log = pd.DataFrame()
+    completed_objects = set()
+
+download_rows = []
+
+available_pmcids = (
+    aws_index.loc[
+        aws_index["AWS_Status"].eq("available"),
+        "PMCID",
+    ]
+    .dropna()
+    .astype(str)
+    .unique()
+)
+
+for article_number, pmcid in enumerate(
+    tqdm(
+        sorted(available_pmcids),
+        desc="PMC AWS media retrieval",
+    ),
+    start=1,
+):
+    try:
+        metadata = load_article_metadata(pmcid)
+        media_urls = metadata.get("media_urls") or []
+        article_version = metadata.get("version")
+        license_code = metadata.get("license_code")
+
+        if not media_urls:
+            download_rows.append({
+                "PMCID": pmcid,
+                "Article_Version": article_version,
+                "Object_URL": None,
+                "Local_Path": None,
+                "File_Name": None,
+                "Extension": None,
+                "Download_Status": "no_media_objects",
+                "Extraction_Status": "not_applicable",
+                "File_Size_MB": None,
+                "License_Code": license_code,
+                "Error": None,
+            })
+            continue
+
+        article_folder = AWS_MEDIA_DIR / pmcid
+        article_folder.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        for object_url in media_urls:
+            object_url = str(object_url)
+            checkpoint_key = f"{pmcid}|{object_url}"
+
+            if checkpoint_key in completed_objects:
+                continue
+
+            filename = safe_filename_from_url(object_url)
+            output_path = article_folder / filename
+
+            try:
+                status = download_public_object(
+                    object_url,
+                    output_path,
+                    CONFIG["max_file_size_mb"],
+                )
+
+                download_rows.append({
+                    "PMCID": pmcid,
+                    "Article_Version": article_version,
+                    "Object_URL": object_url,
+                    "Local_Path": str(output_path),
+                    "File_Name": filename,
+                    "Extension": output_path.suffix.lower(),
+                    "Download_Status": status,
+                    "Extraction_Status": "not_applicable",
+                    "File_Size_MB": round(
+                        output_path.stat().st_size / 1024**2,
+                        4,
+                    ),
+                    "License_Code": license_code,
+                    "Error": None,
+                })
+
+            except Exception as exc:
+                download_rows.append({
+                    "PMCID": pmcid,
+                    "Article_Version": article_version,
+                    "Object_URL": object_url,
+                    "Local_Path": str(output_path),
+                    "File_Name": filename,
+                    "Extension": output_path.suffix.lower(),
+                    "Download_Status": f"error:{type(exc).__name__}",
+                    "Extraction_Status": "not_applicable",
+                    "File_Size_MB": None,
+                    "License_Code": license_code,
+                    "Error": str(exc)[:1000],
+                })
+
+    except Exception as exc:
+        download_rows.append({
+            "PMCID": pmcid,
+            "Article_Version": None,
+            "Object_URL": None,
+            "Local_Path": None,
+            "File_Name": None,
+            "Extension": None,
+            "Download_Status": f"metadata_error:{type(exc).__name__}",
+            "Extraction_Status": "not_applicable",
+            "File_Size_MB": None,
+            "License_Code": None,
+            "Error": str(exc)[:1000],
+        })
+
+    if article_number % CONFIG["checkpoint_every"] == 0:
+        package_log = pd.concat(
+            [package_log, pd.DataFrame(download_rows)],
+            ignore_index=True,
+        )
+
+        package_log.to_csv(
+            AWS_DOWNLOAD_CHECKPOINT,
+            index=False,
+        )
+
+        download_rows = []
+
+if download_rows:
+    package_log = pd.concat(
+        [package_log, pd.DataFrame(download_rows)],
+        ignore_index=True,
+    )
+
+if not package_log.empty:
+    package_log = (
+        package_log
+        .drop_duplicates(
+            ["PMCID", "Object_URL"],
+            keep="last",
+        )
+        .reset_index(drop=True)
+    )
+
+package_log.to_csv(
+    AWS_DOWNLOAD_CHECKPOINT,
+    index=False,
+)
+
+display(
+    package_log["Download_Status"]
+    .value_counts(dropna=False)
+    .to_frame()
+)
+
+=== CELL 14 (code) ===
+display(
+    package_log.loc[
+        package_log["Download_Status"].astype("string").str.contains(
+            "error",
+            case=False,
+            na=False,
+        ),
+        [
+            "PMCID",
+            "Object_URL",
+            "Download_Status",
+            "Error",
+        ],
+    ].head(20)
+)
+
+=== CELL 15 (markdown) ===
+## 7. Inventory AWS-downloaded files and parse supported supplementary tables
+
+The inventory includes all downloaded media objects. Only table-compatible files that also appear supplementary are submitted to the table parsers.
+
+=== CELL 16 (code) ===
+SUPPORTED = {
+    ".xlsx", ".xls", ".xlsm", ".csv", ".tsv",
+    ".tab", ".txt", ".docx", ".ods"
+}
+
+SUPPLEMENT_PATTERNS = [
+    re.compile(pattern, re.I)
+    for pattern in [
+        "supp",
+        "supplement",
+        "additional",
+        "appendix",
+        "dataset",
+        "table",
+        "media",
+        "mmc",
+        "s\\d+",
+    ]
+]
+
+
+def likely_supplement(path):
+    suffix = path.suffix.lower()
+
+    if suffix in SUPPORTED:
+        return True
+
+    return any(
+        pattern.search(path.name)
+        for pattern in SUPPLEMENT_PATTERNS
+    )
+
+
+inventory_rows = []
+
+article_directories = sorted(
+    path
+    for path in AWS_MEDIA_DIR.iterdir()
+    if path.is_dir()
+)
+
+for article_dir in tqdm(
+    article_directories,
+    desc="AWS file inventory",
+):
+    pmcid = article_dir.name
+
+    for path in article_dir.rglob("*"):
+        if not path.is_file():
+            continue
+
+        inventory_rows.append({
+            "PMCID": pmcid,
+            "Relative_Path": str(
+                path.relative_to(article_dir)
+            ),
+            "Absolute_Path": str(path),
+            "File_Name": path.name,
+            "Extension": path.suffix.lower(),
+            "File_Size_MB": round(
+                path.stat().st_size / 1024**2,
+                4,
+            ),
+            "Likely_Supplement": likely_supplement(path),
+            "Parser_Status": (
+                "supported"
+                if path.suffix.lower() in SUPPORTED
+                else "inventory_only"
+            ),
+            "Source_System": "PMC_AWS_Open_Data",
+        })
+
+file_inventory = pd.DataFrame(inventory_rows)
+
+if file_inventory.empty:
+    file_inventory = pd.DataFrame(columns=[
+        "PMCID",
+        "Relative_Path",
+        "Absolute_Path",
+        "File_Name",
+        "Extension",
+        "File_Size_MB",
+        "Likely_Supplement",
+        "Parser_Status",
+        "Source_System",
+    ])
+
+print("Files inventoried:", len(file_inventory))
+print(
+    "Supported supplementary files:",
+    int(
+        (
+            file_inventory["Parser_Status"].eq("supported")
+            & file_inventory["Likely_Supplement"].eq(True)
+        ).sum()
+    ),
+)
+
+
+def unique_cols(columns):
+    seen = {}
+    output = []
+
+    for i, column in enumerate(columns):
+        base = re.sub(
+            r"\s+",
+            " ",
+            str(column) if column is not None else "",
+        ).strip() or f"Unnamed_{i}"
+
+        seen[base] = seen.get(base, 0) + 1
+
+        output.append(
+            base
+            if seen[base] == 1
+            else f"{base}__{seen[base]}"
+        )
+
+    return output
+
+
+def trim(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = (
+        df
+        .dropna(how="all")
+        .dropna(axis=1, how="all")
+    )
+
+    if df.empty:
+        return df
+
+    df.columns = unique_cols(df.columns)
+
+    return (
+        df
+        .head(CONFIG["max_rows_per_table"])
+        .reset_index(drop=True)
+    )
+
+
+def parse_file(path):
+    if path.stat().st_size > CONFIG["max_file_size_mb"] * 1024**2:
+        raise RuntimeError("File exceeds parser size limit")
+
+    suffix = path.suffix.lower()
+    output = []
+
+    if suffix in {".xlsx", ".xls", ".xlsm", ".ods"}:
+        engine = (
+            "xlrd"
+            if suffix == ".xls"
+            else "odf"
+            if suffix == ".ods"
+            else None
+        )
+
+        workbook = pd.ExcelFile(path, engine=engine)
+
+        for sheet in workbook.sheet_names[
+            :CONFIG["max_excel_sheets_per_file"]
+        ]:
+            try:
+                df = trim(
+                    pd.read_excel(
+                        workbook,
+                        sheet_name=sheet,
+                        dtype="string",
+                    )
+                )
+
+                if not df.empty:
+                    output.append((str(sheet), df))
+
+            except Exception:
+                continue
+
+    elif suffix in {".csv", ".tsv", ".tab", ".txt"}:
+        candidates = [
+            {
+                "sep": None,
+                "engine": "python",
+                "encoding": "utf-8",
+            },
+            {
+                "sep": "\t",
+                "engine": "python",
+                "encoding": "utf-8",
+            },
+            {
+                "sep": ",",
+                "engine": "python",
+                "encoding": "latin-1",
+            },
+            {
+                "sep": ";",
+                "engine": "python",
+                "encoding": "latin-1",
+            },
+        ]
+
+        for kwargs in candidates:
+            try:
+                df = trim(
+                    pd.read_csv(
+                        path,
+                        dtype="string",
+                        on_bad_lines="skip",
+                        **kwargs,
+                    )
+                )
+
+                if not df.empty:
+                    output = [("Delimited", df)]
+                    break
+
+            except Exception:
+                continue
+
+    elif suffix == ".docx":
+        document = Document(path)
+
+        for table_number, table in enumerate(
+            document.tables,
+            start=1,
+        ):
+            rows = [
+                [cell.text.strip() for cell in row.cells]
+                for row in table.rows
+            ]
+
+            if len(rows) < 2:
+                continue
+
+            width = max(map(len, rows))
+            rows = [
+                row + [""] * (width - len(row))
+                for row in rows
+            ]
+
+            df = trim(
+                pd.DataFrame(
+                    rows[1:],
+                    columns=unique_cols(rows[0]),
+                    dtype="string",
+                )
+            )
+
+            if not df.empty:
+                output.append(
+                    (f"DOCX_Table_{table_number}", df)
+                )
+
+    return output
+
+
+PARSE_INDEX = (
+    PUBLICATION_DIR /
+    "Supplementary_Table_Parse_Index_AWS_checkpoint.csv"
+)
+
+MANIFEST = (
+    PUBLICATION_DIR /
+    "Supplementary_Normalized_Table_Manifest_AWS.csv"
+)
+
+if PARSE_INDEX.exists():
+    parse_index = pd.read_csv(
+        PARSE_INDEX,
+        dtype="string",
+    )
+
+    completed_paths = set(
+        parse_index.loc[
+            parse_index["Parse_Status"].eq("parsed"),
+            "Absolute_Path",
+        ]
+        .dropna()
+        .astype(str)
+    )
+else:
+    parse_index = pd.DataFrame()
+    completed_paths = set()
+
+parse_rows = []
+manifest_rows = []
+
+supported_inventory = file_inventory.loc[
+    file_inventory["Parser_Status"].eq("supported")
+    & file_inventory["Likely_Supplement"].eq(True)
+].copy()
+
+for i, item in enumerate(
+    tqdm(
+        supported_inventory.itertuples(index=False),
+        total=len(supported_inventory),
+        desc="Parse supplementary tables",
+    ),
+    start=1,
+):
+    path = Path(item.Absolute_Path)
+
+    if str(path) in completed_paths:
+        continue
+
+    try:
+        tables = parse_file(path)
+
+        if not tables:
+            parse_rows.append({
+                "PMCID": item.PMCID,
+                "Absolute_Path": str(path),
+                "Parse_Status": "no_tables",
+                "Table_Count": 0,
+                "Error": None,
+            })
+
+        else:
+            path_hash = hashlib.sha256(
+                str(path).encode("utf-8")
+            ).hexdigest()[:16]
+
+            for table_number, (sheet, df) in enumerate(
+                tables,
+                start=1,
+            ):
+                table_id = (
+                    f"{item.PMCID}_"
+                    f"{path_hash}_"
+                    f"{table_number:03d}"
+                )
+
+                output_path = TABLE_DIR / f"{table_id}.parquet"
+
+                df.insert(
+                    0,
+                    "Source_Row_Number",
+                    np.arange(2, len(df) + 2),
+                )
+
+                df.to_parquet(
+                    output_path,
+                    index=False,
+                )
+
+                manifest_rows.append({
+                    "Table_ID": table_id,
+                    "PMCID": item.PMCID,
+                    "Source_File": str(path),
+                    "Relative_Path": item.Relative_Path,
+                    "Sheet_or_Table": sheet,
+                    "Normalized_Table_Path": str(output_path),
+                    "Row_Count": len(df),
+                    "Column_Count": len(df.columns) - 1,
+                    "Columns": " | ".join(
+                        column
+                        for column in df.columns
+                        if column != "Source_Row_Number"
+                    ),
+                })
+
+            parse_rows.append({
+                "PMCID": item.PMCID,
+                "Absolute_Path": str(path),
+                "Parse_Status": "parsed",
+                "Table_Count": len(tables),
+                "Error": None,
+            })
+
+    except Exception as exc:
+        parse_rows.append({
+            "PMCID": item.PMCID,
+            "Absolute_Path": str(path),
+            "Parse_Status": f"error:{type(exc).__name__}",
+            "Table_Count": 0,
+            "Error": str(exc)[:1000],
+        })
+
+    if i % CONFIG["checkpoint_every"] == 0:
+        parse_index = pd.concat(
+            [parse_index, pd.DataFrame(parse_rows)],
+            ignore_index=True,
+        )
+
+        parse_index.to_csv(
+            PARSE_INDEX,
+            index=False,
+        )
+
+        parse_rows = []
+
+        if manifest_rows:
+            existing_manifest = (
+                pd.read_csv(MANIFEST, dtype="string")
+                if MANIFEST.exists()
+                else pd.DataFrame()
+            )
+
+            combined_manifest = pd.concat(
+                [
+                    existing_manifest,
+                    pd.DataFrame(manifest_rows),
+                ],
+                ignore_index=True,
+            )
+
+            combined_manifest.drop_duplicates(
+                "Table_ID",
+                keep="last",
+            ).to_csv(
+                MANIFEST,
+                index=False,
+            )
+
+            manifest_rows = []
+
+if parse_rows:
+    parse_index = pd.concat(
+        [parse_index, pd.DataFrame(parse_rows)],
+        ignore_index=True,
+    )
+
+if not parse_index.empty:
+    parse_index = parse_index.drop_duplicates(
+        "Absolute_Path",
+        keep="last",
+    )
+
+parse_index.to_csv(
+    PARSE_INDEX,
+    index=False,
+)
+
+if manifest_rows:
+    existing_manifest = (
+        pd.read_csv(MANIFEST, dtype="string")
+        if MANIFEST.exists()
+        else pd.DataFrame()
+    )
+
+    pd.concat(
+        [
+            existing_manifest,
+            pd.DataFrame(manifest_rows),
+        ],
+        ignore_index=True,
+    ).drop_duplicates(
+        "Table_ID",
+        keep="last",
+    ).to_csv(
+        MANIFEST,
+        index=False,
+    )
+
+table_manifest = (
+    pd.read_csv(MANIFEST, dtype="string")
+    if MANIFEST.exists()
+    else pd.DataFrame(columns=[
+        "Table_ID",
+        "PMCID",
+        "Source_File",
+        "Relative_Path",
+        "Sheet_or_Table",
+        "Normalized_Table_Path",
+        "Row_Count",
+        "Column_Count",
+        "Columns",
+    ])
+)
+
+print("Normalized tables:", len(table_manifest))
+
+=== CELL 17 (markdown) ===
+## 8. Scan rows for exact identifiers
+
+=== CELL 18 (code) ===
+def safe(v): return "" if v is None or pd.isna(v) else re.sub(r"\s+"," ",str(v)).strip()
+MATCH_DIR=PUBLICATION_DIR/"table_match_checkpoints"; MATCH_DIR.mkdir(exist_ok=True)
+for it in tqdm(table_manifest.itertuples(index=False),total=len(table_manifest),desc="Identifier scanning"):
+    cp=MATCH_DIR/f"{it.Table_ID}.parquet"
+    if cp.exists(): continue
+    local=[]
+    try:
+        df=pd.read_parquet(it.Normalized_Table_Path); cols=[c for c in df.columns if c!="Source_Row_Number"]
+        for row in df.to_dict("records"):
+            txt=" || ".join(f"{c}={safe(row.get(c))}" for c in cols if safe(row.get(c)))
+            if not txt: continue
+            src=row.get("Source_Row_Number")
+            for acc in sorted(set(x.upper() for x in ASSEMBLY_RE.findall(txt))):
+                n=norm_assembly(acc); gids=assembly_lookup.get(n,[]); local.append({"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Source_File":it.Source_File,"Sheet_or_Table":it.Sheet_or_Table,"Source_Row_Number":src,"Identifier_Type":"Assembly","Matched_Identifier":acc,"Normalized_Identifier":n,"Genome_IDs":"|".join(gids),"Genome_Match_Count":len(gids),"Match_Level":"Genome","Match_Method":"exact_assembly_accession","Match_Confidence":1.0 if gids else 0.6,"Auto_Acceptable":bool(gids and CONFIG["auto_accept_exact_assembly"]),"Row_Text":txt})
+            for acc in sorted(set(x.upper() for x in BIOSAMPLE_RE.findall(txt))):
+                n=norm(acc); gids=biosample_lookup.get(n,[]); local.append({"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Source_File":it.Source_File,"Sheet_or_Table":it.Sheet_or_Table,"Source_Row_Number":src,"Identifier_Type":"BioSample","Matched_Identifier":acc,"Normalized_Identifier":n,"Genome_IDs":"|".join(gids),"Genome_Match_Count":len(gids),"Match_Level":"Genome","Match_Method":"exact_biosample_accession","Match_Confidence":0.98 if gids else 0.6,"Auto_Acceptable":bool(gids and CONFIG["auto_accept_exact_biosample"]),"Row_Text":txt})
+            for acc in sorted(set(x.upper() for x in BIOPROJECT_RE.findall(txt))):
+                n=norm(acc); gids=bioproject_lookup.get(n,[]); local.append({"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Source_File":it.Source_File,"Sheet_or_Table":it.Sheet_or_Table,"Source_Row_Number":src,"Identifier_Type":"BioProject","Matched_Identifier":acc,"Normalized_Identifier":n,"Genome_IDs":"|".join(gids),"Genome_Match_Count":len(gids),"Match_Level":"Project","Match_Method":"exact_bioproject_accession","Match_Confidence":0.75 if gids else 0.55,"Auto_Acceptable":False,"Row_Text":txt})
+            for acc in sorted(set(x.upper() for x in SRA_RE.findall(txt))):
+                local.append({"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Source_File":it.Source_File,"Sheet_or_Table":it.Sheet_or_Table,"Source_Row_Number":src,"Identifier_Type":"SRA","Matched_Identifier":acc,"Normalized_Identifier":acc,"Genome_IDs":"","Genome_Match_Count":0,"Match_Level":"Candidate","Match_Method":"exact_sra_accession_unresolved","Match_Confidence":0.55,"Auto_Acceptable":False,"Row_Text":txt})
+        pd.DataFrame(local).to_parquet(cp,index=False)
+    except Exception as exc:
+        print("Scan error",it.Table_ID,type(exc).__name__)
+files=sorted(MATCH_DIR.glob("*.parquet")); identifier_matches=pd.concat([pd.read_parquet(p) for p in files],ignore_index=True) if files else pd.DataFrame()
+print("Identifier matches:",len(identifier_matches))
+
+=== CELL 19 (markdown) ===
+## 9. Detect metadata columns and build sample-level evidence ledger
+
+=== CELL 20 (code) ===
+FIELD_PATTERNS={
+"Country":[r"\bcountry\b",r"\blocation\b",r"\borigin\b"],
+"Region":[r"\bregion\b",r"\bprovince\b",r"\bstate\b",r"\bcity\b",r"\bdistrict\b"],
+"Collection_Date":[r"collection date",r"date collected",r"sampling date",r"\byear\b",r"\bdate\b"],
+"Host":[r"\bhost\b",r"\bpatient\b",r"\banimal\b"],
+"Isolation_Source":[r"isolation source",r"\bspecimen\b",r"sample type",r"\bsource\b"],
+"Hospital":[r"\bhospital\b",r"medical center",r"healthcare facility",r"\bward\b"],
+"Healthcare_Setting":[r"\bicu\b",r"\bnicu\b",r"\bunit\b",r"\bdepartment\b"],
+"Infection_Type":[r"\binfection\b",r"\bdiagnosis\b",r"clinical syndrome",r"\bdisease\b"],
+"Resistance_Phenotype":[r"resistance phenotype",r"\bphenotype\b",r"\bmdr\b",r"\bxdr\b",r"\besbl\b",r"carbapenem resistant"],
+"Antibiotic_Susceptibility":[r"\bmic\b",r"minimum inhibitory concentration",r"\bsusceptibility\b",r"\bast\b",r"\bresistant\b",r"\bsusceptible\b"],
+"Sequence_Type":[r"sequence type",r"\bmlst\b",r"^st$",r"st type"],
+"Capsule_Type":[r"\bcapsule\b",r"kl type",r"k locus",r"\bserotype\b"],
+"O_Antigen_Type":[r"o locus",r"o antigen",r"\botype\b"],
+"Resistance_Genes":[r"resistance gene",r"amr gene",r"\bcarbapenemase\b",r"\bbla\b"],
+"Virulence_Genes":[r"virulence gene",r"virulence factor",r"\bvirulome\b"],
+"Plasmid":[r"\bplasmid\b",r"\breplicon\b",r"inc type"],
+"Strain_or_Isolate":[r"\bstrain\b",r"\bisolate\b",r"sample id",r"sample name"],
+"Patient_Age":[r"\bage\b",r"patient age"],
+"Patient_Sex":[r"\bsex\b",r"\bgender\b"],
+"Outcome":[r"\boutcome\b",r"\bmortality\b",r"\bdeath\b",r"\bsurvival\b"]}
+COMPILED={k:[re.compile(p,re.I) for p in v] for k,v in FIELD_PATTERNS.items()}
+def classify(col): return [k for k,ps in COMPILED.items() if any(p.search(str(col).strip()) for p in ps)]
+column_rows=[]
+for it in table_manifest.itertuples(index=False):
+    try:
+        df=pd.read_parquet(it.Normalized_Table_Path)
+        for c in df.columns:
+            if c=="Source_Row_Number": continue
+            f=classify(c); column_rows.append({"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Column_Name":c,"Candidate_Fields":"|".join(f),"Candidate_Field_Count":len(f),"Requires_Manual_Review":len(f)!=1})
+    except Exception: pass
+column_dictionary=pd.DataFrame(column_rows)
+accepted=identifier_matches.loc[identifier_matches["Auto_Acceptable"].eq(True) & identifier_matches["Genome_IDs"].astype("string").str.len().gt(0)].copy() if not identifier_matches.empty else pd.DataFrame()
+ev=[]
+if not accepted.empty:
+    groups={k:v for k,v in accepted.groupby("Table_ID")}
+    for it in tqdm(table_manifest.itertuples(index=False),total=len(table_manifest),desc="Evidence"):
+        if it.Table_ID not in groups: continue
+        df=pd.read_parquet(it.Normalized_Table_Path); fieldcols={}
+        for c in df.columns:
+            if c=="Source_Row_Number":continue
+            for f in classify(c): fieldcols.setdefault(f,[]).append(c)
+        lookup={int(r["Source_Row_Number"]):r for r in df.to_dict("records") if pd.notna(r.get("Source_Row_Number"))}
+        for m in groups[it.Table_ID].itertuples(index=False):
+            row=lookup.get(int(float(m.Source_Row_Number)))
+            if row is None: continue
+            for gid in [x for x in str(m.Genome_IDs).split("|") if x]:
+                for f,cols in fieldcols.items():
+                    for c in cols:
+                        v=safe(row.get(c))
+                        if v: ev.append({"Genome_ID":gid,"Evidence_Level":"Sample_Row_Exact_Identifier","Identifier_Type":m.Identifier_Type,"Matched_Identifier":m.Matched_Identifier,"Match_Method":m.Match_Method,"Match_Confidence":float(m.Match_Confidence),"Field":f,"Raw_Value":v,"Normalized_Value":v,"Source_Column":c,"Source_Row_Number":int(float(m.Source_Row_Number)),"Table_ID":it.Table_ID,"PMCID":it.PMCID,"Source_File":it.Source_File,"Sheet_or_Table":it.Sheet_or_Table,"Auto_Accepted":True,"Validator":None,"Validation_Status":"Pending","Validation_Notes":None})
+sample_evidence=pd.DataFrame(ev)
+if not sample_evidence.empty:
+    sample_evidence=sample_evidence.drop_duplicates(["Genome_ID","Field","Raw_Value","Table_ID","Source_Row_Number","Matched_Identifier"]).reset_index(drop=True)
+    sample_evidence.insert(0,"Sample_Evidence_ID",[f"SEVID_{i:010d}" for i in range(1,len(sample_evidence)+1)])
+print("Sample evidence:",len(sample_evidence))
+
+=== CELL 21 (markdown) ===
+## 10. Conflicts and conservative enrichment
+
+=== CELL 22 (code) ===
+if sample_evidence.empty:
+    conflict_summary=pd.DataFrame(columns=["Genome_ID","Field","Distinct_Value_Count","Values","Evidence_Count","PMCID_Count","Conflict_Flag"])
+    enriched_fields=pd.DataFrame({"Genome_ID":core["Genome_ID"].unique()})
+else:
+    conflict_summary=sample_evidence.groupby(["Genome_ID","Field"]).agg(Distinct_Value_Count=("Normalized_Value",lambda x:len(set(v for v in x.astype(str) if v.strip()))),Values=("Normalized_Value",lambda x:" | ".join(sorted(set(v for v in x.astype(str) if v.strip())))),Evidence_Count=("Sample_Evidence_ID","count"),PMCID_Count=("PMCID","nunique")).reset_index()
+    conflict_summary["Conflict_Flag"]=conflict_summary["Distinct_Value_Count"]>1
+    sample_evidence=sample_evidence.merge(conflict_summary[["Genome_ID","Field","Conflict_Flag"]],on=["Genome_ID","Field"],how="left")
+    good=sample_evidence.loc[~sample_evidence["Conflict_Flag"].fillna(False)]
+    wide=good.groupby(["Genome_ID","Field"])["Normalized_Value"].apply(lambda x:next(iter(sorted(set(v for v in x.astype(str) if v.strip()))),"")).unstack(fill_value="").reset_index()
+    enriched_fields=wide.rename(columns={c:f"Supplement_{c}" for c in wide.columns if c!="Genome_ID"})
+enriched_genomes=core.merge(enriched_fields,on="Genome_ID",how="left",validate="one_to_one")
+if not sample_evidence.empty:
+    counts=sample_evidence.groupby("Genome_ID").agg(Supplement_Evidence_Count=("Sample_Evidence_ID","count"),Supplement_Article_Count=("PMCID","nunique"),Supplement_Table_Count=("Table_ID","nunique"),Supplement_Conflict_Count=("Conflict_Flag","sum")).reset_index()
+    enriched_genomes=enriched_genomes.merge(counts,on="Genome_ID",how="left",validate="one_to_one")
+for c in ["Supplement_Evidence_Count","Supplement_Article_Count","Supplement_Table_Count","Supplement_Conflict_Count"]:
+    if c not in enriched_genomes.columns: enriched_genomes[c]=0
+    enriched_genomes[c]=enriched_genomes[c].fillna(0).astype(int)
+enriched_genomes["Supplement_Metadata_Available"]=enriched_genomes["Supplement_Evidence_Count"]>0
+print("Genomes enriched:",int(enriched_genomes["Supplement_Metadata_Available"].sum()))
+
+=== CELL 23 (markdown) ===
+## 11. Export outputs and validation workbook
+
+=== CELL 24 (code) ===
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+OUTPUTS = {
+    "oa_index": PUBLICATION_DIR / "PMC_AWS_Article_Metadata_Index.csv",
+    "download_log": PUBLICATION_DIR / "PMC_AWS_Media_Download_Log.csv",
+    "file_inventory": PUBLICATION_DIR / "Supplementary_File_Inventory_AWS.csv",
+    "parse_index": PUBLICATION_DIR / "Supplementary_Table_Parse_Index_AWS.csv",
+    "table_manifest": PUBLICATION_DIR / "Supplementary_Normalized_Table_Manifest_AWS.csv",
+    "identifier_csv": PUBLICATION_DIR / "Supplementary_Identifier_Matches.csv",
+    "identifier_parquet": PUBLICATION_DIR / "Supplementary_Identifier_Matches.parquet",
+    "column_dictionary": PUBLICATION_DIR / "Supplementary_Column_Dictionary.csv",
+    "evidence_csv": PUBLICATION_DIR / "Sample_Level_Metadata_Evidence_Ledger.csv",
+    "evidence_parquet": PUBLICATION_DIR / "Sample_Level_Metadata_Evidence_Ledger.parquet",
+    "conflicts": VALIDATION_DIR / "Supplementary_Metadata_Conflicts.csv",
+    "enriched_csv": FINAL_DIR / "Genome_Master_Supplement_Enriched.csv",
+    "enriched_parquet": FINAL_DIR / "Genome_Master_Supplement_Enriched.parquet",
+    "validation": VALIDATION_DIR / "Phase3B_Supplementary_Metadata_Validation.xlsx",
+    "run_log": PUBLICATION_DIR / "Phase3B_Run_Log.json",
+}
+
+oa_index.to_csv(OUTPUTS["oa_index"], index=False)
+package_log.to_csv(OUTPUTS["download_log"], index=False)
+file_inventory.to_csv(OUTPUTS["file_inventory"], index=False)
+parse_index.to_csv(OUTPUTS["parse_index"], index=False)
+table_manifest.to_csv(OUTPUTS["table_manifest"], index=False)
+
+identifier_matches.to_csv(OUTPUTS["identifier_csv"], index=False)
+identifier_matches.to_parquet(OUTPUTS["identifier_parquet"], index=False)
+column_dictionary.to_csv(OUTPUTS["column_dictionary"], index=False)
+
+sample_evidence.to_csv(OUTPUTS["evidence_csv"], index=False)
+sample_evidence.to_parquet(OUTPUTS["evidence_parquet"], index=False)
+conflict_summary.to_csv(OUTPUTS["conflicts"], index=False)
+
+enriched_genomes.to_csv(OUTPUTS["enriched_csv"], index=False)
+enriched_genomes.to_parquet(OUTPUTS["enriched_parquet"], index=False)
+
+downloaded_or_cached = (
+    int(
+        package_log["Download_Status"]
+        .isin(["downloaded", "cached"])
+        .sum()
+    )
+    if not package_log.empty
+    else 0
+)
+
+articles_with_media = (
+    int(
+        package_log.loc[
+            package_log["Download_Status"]
+            .isin(["downloaded", "cached"]),
+            "PMCID",
+        ]
+        .nunique()
+    )
+    if not package_log.empty
+    else 0
+)
+
+metrics = pd.DataFrame([
+    ("Core genomes", len(core)),
+    ("Linked PMCID articles", len(unique_articles)),
+    (
+        "PMC AWS article versions available",
+        int(aws_index["AWS_Status"].eq("available").sum()),
+    ),
+    ("Articles with downloaded media", articles_with_media),
+    ("Media objects downloaded or cached", downloaded_or_cached),
+    ("Files inventoried", len(file_inventory)),
+    (
+        "Supported supplementary files",
+        int(
+            (
+                file_inventory["Parser_Status"].eq("supported")
+                & file_inventory["Likely_Supplement"].eq(True)
+            ).sum()
+        ),
+    ),
+    ("Normalized tables", len(table_manifest)),
+    ("Identifier matches", len(identifier_matches)),
+    (
+        "Exact genome-level matches",
+        int(
+            identifier_matches["Auto_Acceptable"]
+            .eq(True)
+            .sum()
+        )
+        if not identifier_matches.empty
+        else 0,
+    ),
+    ("Sample evidence records", len(sample_evidence)),
+    (
+        "Genomes with supplementary metadata",
+        int(
+            enriched_genomes[
+                "Supplement_Metadata_Available"
+            ].sum()
+        ),
+    ),
+    (
+        "Genome-field conflicts",
+        int(conflict_summary["Conflict_Flag"].sum())
+        if not conflict_summary.empty
+        else 0,
+    ),
+], columns=["Metric", "Value"])
+
+with pd.ExcelWriter(
+    OUTPUTS["validation"],
+    engine="openpyxl",
+) as writer:
+    metrics.to_excel(
+        writer,
+        sheet_name="Summary",
+        index=False,
+    )
+
+    oa_index.head(100000).to_excel(
+        writer,
+        sheet_name="AWS_Article_Index",
+        index=False,
+    )
+
+    package_log.head(200000).to_excel(
+        writer,
+        sheet_name="AWS_Download_Log",
+        index=False,
+    )
+
+    file_inventory.head(200000).to_excel(
+        writer,
+        sheet_name="File_Inventory",
+        index=False,
+    )
+
+    parse_index.head(200000).to_excel(
+        writer,
+        sheet_name="Parse_Index",
+        index=False,
+    )
+
+    table_manifest.head(200000).to_excel(
+        writer,
+        sheet_name="Table_Manifest",
+        index=False,
+    )
+
+    identifier_matches.head(500000).to_excel(
+        writer,
+        sheet_name="Identifier_Matches",
+        index=False,
+    )
+
+    sample_evidence.head(500000).to_excel(
+        writer,
+        sheet_name="Sample_Evidence",
+        index=False,
+    )
+
+    conflict_summary.loc[
+        conflict_summary["Conflict_Flag"].fillna(False)
+    ].head(200000).to_excel(
+        writer,
+        sheet_name="Conflicts",
+        index=False,
+    )
+
+    column_dictionary.loc[
+        column_dictionary["Candidate_Field_Count"].gt(0)
+    ].head(200000).to_excel(
+        writer,
+        sheet_name="Column_Dictionary",
+        index=False,
+    )
+
+workbook = load_workbook(OUTPUTS["validation"])
+header_fill = PatternFill("solid", fgColor="1F4E78")
+header_font = Font(color="FFFFFF", bold=True)
+
+for worksheet in workbook.worksheets:
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+
+    for cell in worksheet[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(
+            horizontal="center",
+            vertical="center",
+            wrap_text=True,
+        )
+
+    for column in worksheet.columns:
+        letter = get_column_letter(column[0].column)
+        lengths = [
+            len(str(cell.value or ""))
+            for cell in list(column)[:300]
+        ]
+        worksheet.column_dimensions[letter].width = min(
+            max(lengths + [10]) + 2,
+            55,
+        )
+
+workbook.save(OUTPUTS["validation"])
+
+run_log = {
+    "phase": "3B_AWS_supplementary_table_mining",
+    "run_utc": datetime.now(timezone.utc).isoformat(),
+    "configuration": CONFIG,
+    "inputs": {
+        "core": str(CORE_INPUT),
+        "pubmed": str(PUBMED_INPUT),
+        "links": str(LINK_INPUT),
+    },
+    "metrics": {
+        row.Metric: int(row.Value)
+        for row in metrics.itertuples(index=False)
+    },
+    "outputs": {
+        key: str(value)
+        for key, value in OUTPUTS.items()
+    },
+    "warning": (
+        "Only exact Assembly and BioSample matches are "
+        "automatically accepted."
+    ),
+}
+
+OUTPUTS["run_log"].write_text(
+    json.dumps(run_log, indent=2),
+    encoding="utf-8",
+)
+
+display(metrics)
+
+for key, path in OUTPUTS.items():
+    print(
+        ("PASS" if path.exists() else "FAIL"),
+        path.name,
+        (
+            f"{path.stat().st_size / 1024**2:.2f} MB"
+            if path.exists()
+            else ""
+        ),
+    )
+
+=== CELL 25 (markdown) ===
+## 12. Final consistency checks
+
+=== CELL 26 (code) ===
+checks = {
+    "Core row count preserved":
+        len(enriched_genomes) == len(core),
+
+    "Genome IDs remain unique":
+        not enriched_genomes["Genome_ID"].duplicated().any(),
+
+    "AWS article index has unique PMCIDs":
+        aws_index.empty
+        or not aws_index["PMCID"].duplicated().any(),
+
+    "Downloaded objects have local paths":
+        package_log.empty
+        or package_log.loc[
+            package_log["Download_Status"].isin(
+                ["downloaded", "cached"]
+            ),
+            "Local_Path",
+        ].notna().all(),
+
+    "Table IDs unique":
+        table_manifest.empty
+        or not table_manifest["Table_ID"].duplicated().any(),
+
+    "Accepted matches exact Assembly or BioSample":
+        accepted.empty
+        or accepted["Identifier_Type"]
+        .isin(["Assembly", "BioSample"])
+        .all(),
+
+    "Sample evidence has Genome_ID":
+        sample_evidence.empty
+        or sample_evidence["Genome_ID"].notna().all(),
+
+    "Sample evidence IDs unique":
+        sample_evidence.empty
+        or not sample_evidence[
+            "Sample_Evidence_ID"
+        ].duplicated().any(),
+
+    "Validation workbook exists":
+        OUTPUTS["validation"].exists(),
+
+    "Run log exists":
+        OUTPUTS["run_log"].exists(),
+}
+
+for label, passed in checks.items():
+    print(
+        ("PASS" if passed else "FAIL"),
+        label,
+    )
+
+if not all(checks.values()):
+    raise AssertionError(
+        "Phase 3B consistency check failed"
+    )
+
+print("\nPhase 3B completed successfully.")
+
+=== CELL 27 (markdown) ===
+## Interpretation
+
+This corrected notebook does not use the obsolete PMC legacy TAR-package URLs.
+
+The main retrieval outputs are:
+
+- `PMC_AWS_Article_Metadata_Index.csv`
+- `PMC_AWS_Media_Download_Log.csv`
+- `Supplementary_File_Inventory_AWS.csv`
+- `Supplementary_Normalized_Table_Manifest_AWS.csv`
+
+The main biological outputs remain:
+
+- `Supplementary_Identifier_Matches.csv`
+- `Sample_Level_Metadata_Evidence_Ledger.csv`
+- `Genome_Master_Supplement_Enriched.parquet`
+- `Phase3B_Supplementary_Metadata_Validation.xlsx`
+
+### Automatic acceptance rule
+
+Only exact Assembly or BioSample accession matches are attached automatically to genomes.
+
+BioProject-only evidence, unresolved SRA accessions, strain-name matches, PDF-only information and conflicting values require additional validation.

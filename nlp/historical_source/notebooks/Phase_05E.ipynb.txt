@@ -1,0 +1,4094 @@
+HISTORICAL SOURCE REFERENCE — Phase 05E
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/05E_Heldout_Failure_Diagnosis_and_NLP_v32_Development.ipynb.ipynb
+Original staged SHA-256: 189d1814bbafb914da147999e8262935594e57a82134f72721f4a63107c00f30
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (code) ===
+# ============================================================
+# PHASE 5E
+# HELD-OUT FAILURE DIAGNOSIS + NLP v3.2 DEVELOPMENT
+# ============================================================
+
+%pip install -q \
+    pandas \
+    numpy \
+    scipy \
+    scikit-learn \
+    statsmodels \
+    openpyxl \
+    pyarrow \
+    matplotlib \
+    tqdm
+
+print("Dependencies installed.")
+
+=== CELL 1 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+from tqdm.auto import tqdm
+
+import hashlib
+import json
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# PROJECT PATHS
+# ============================================================
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE5C1_DIR = (
+    PROJECT_ROOT
+    / "Phase5C1_NLP_Error_Recovery"
+)
+
+PHASE5D_ANALYSIS_DIR = (
+    PHASE5C1_DIR
+    / "Phase5D_PostValidation_Analysis"
+)
+
+PHASE5E_DIR = (
+    PROJECT_ROOT
+    / "Phase5E_NLP_v32_Development"
+)
+
+TABLE_DIR = PHASE5E_DIR / "tables"
+AUDIT_DIR = PHASE5E_DIR / "audit"
+MODEL_DIR = PHASE5E_DIR / "model"
+FIGURE_DIR = PHASE5E_DIR / "figures"
+PHASE5F_DIR = PHASE5E_DIR / "Phase5F_Fresh_Heldout"
+
+for folder in [
+    PHASE5E_DIR,
+    TABLE_DIR,
+    AUDIT_DIR,
+    MODEL_DIR,
+    FIGURE_DIR,
+    PHASE5F_DIR,
+]:
+    folder.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+
+CONFIG = {
+
+    # Primary automation target
+    "target_ppv": 0.95,
+
+    # We prefer some practical coverage rather than
+    # allowing a threshold that retains one or two records.
+    "minimum_auto_records_per_category": 20,
+
+    # Categories requiring explicit relation modelling
+    "relation_categories": [
+        "Antibiotic_AST",
+        "Resistance_Gene",
+    ],
+
+    # Context-dependent categories remain abstention-first
+    "manual_only_categories": [
+        "Clinical_Outcome",
+        "Host",
+        "Infection_Status",
+        "Isolation_Source",
+        "Transmission_Outbreak",
+    ],
+
+    # CV
+    "outer_folds": 5,
+    "inner_folds": 4,
+    "random_seed": 20260811,
+
+    # Bootstrap
+    "bootstrap_iterations": 2000,
+
+    # Phase 5F
+    "heldout_auto_target": 300,
+    "heldout_manual_target": 150,
+}
+
+
+print("Phase 5E directory:")
+print(PHASE5E_DIR)
+
+=== CELL 2 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+from tqdm.auto import tqdm
+
+import hashlib
+import json
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# PROJECT PATHS
+# ============================================================
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE5C1_DIR = (
+    PROJECT_ROOT
+    / "Phase5C1_NLP_Error_Recovery"
+)
+
+PHASE5D_ANALYSIS_DIR = (
+    PHASE5C1_DIR
+    / "Phase5D_PostValidation_Analysis"
+)
+
+PHASE5E_DIR = (
+    PROJECT_ROOT
+    / "Phase5E_NLP_v32_Development"
+)
+
+TABLE_DIR = PHASE5E_DIR / "tables"
+AUDIT_DIR = PHASE5E_DIR / "audit"
+MODEL_DIR = PHASE5E_DIR / "model"
+FIGURE_DIR = PHASE5E_DIR / "figures"
+PHASE5F_DIR = PHASE5E_DIR / "Phase5F_Fresh_Heldout"
+
+for folder in [
+    PHASE5E_DIR,
+    TABLE_DIR,
+    AUDIT_DIR,
+    MODEL_DIR,
+    FIGURE_DIR,
+    PHASE5F_DIR,
+]:
+    folder.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+
+CONFIG = {
+
+    # Primary automation target
+    "target_ppv": 0.95,
+
+    # We prefer some practical coverage rather than
+    # allowing a threshold that retains one or two records.
+    "minimum_auto_records_per_category": 20,
+
+    # Categories requiring explicit relation modelling
+    "relation_categories": [
+        "Antibiotic_AST",
+        "Resistance_Gene",
+    ],
+
+    # Context-dependent categories remain abstention-first
+    "manual_only_categories": [
+        "Clinical_Outcome",
+        "Host",
+        "Infection_Status",
+        "Isolation_Source",
+        "Transmission_Outbreak",
+    ],
+
+    # CV
+    "outer_folds": 5,
+    "inner_folds": 4,
+    "random_seed": 20260811,
+
+    # Bootstrap
+    "bootstrap_iterations": 2000,
+
+    # Phase 5F
+    "heldout_auto_target": 300,
+    "heldout_manual_target": 150,
+}
+
+
+print("Phase 5E directory:")
+print(PHASE5E_DIR)
+
+=== CELL 3 (code) ===
+# ============================================================
+# LOCATE INPUTS
+# ============================================================
+
+gold_candidates = [
+
+    PHASE5D_ANALYSIS_DIR
+    / "freeze"
+    / "02_Phase5D_Final_Heldout_Gold_Standard.csv",
+
+    PHASE5C1_DIR
+    / "Phase5D_PostValidation_Analysis"
+    / "freeze"
+    / "02_Phase5D_Final_Heldout_Gold_Standard.csv",
+]
+
+
+GOLD_STANDARD = None
+
+for path in gold_candidates:
+
+    if path.exists():
+        GOLD_STANDARD = path
+        break
+
+
+if GOLD_STANDARD is None:
+
+    matches = list(
+        PROJECT_ROOT.rglob(
+            "02_Phase5D_Final_Heldout_Gold_Standard.csv"
+        )
+    )
+
+    if matches:
+        GOLD_STANDARD = matches[-1]
+
+
+if GOLD_STANDARD is None:
+    raise FileNotFoundError(
+        "Phase 5D gold standard not found."
+    )
+
+
+full_candidates = [
+
+    PHASE5C1_DIR
+    / "Phase4_v31d_Final"
+    / "01_Phase4_v31d_All_Evidence.csv",
+]
+
+
+FULL_LEDGER = None
+
+for path in full_candidates:
+
+    if path.exists():
+        FULL_LEDGER = path
+        break
+
+
+if FULL_LEDGER is None:
+
+    matches = list(
+        PROJECT_ROOT.rglob(
+            "01_Phase4_v31d_All_Evidence.csv"
+        )
+    )
+
+    if matches:
+        FULL_LEDGER = matches[-1]
+
+
+if FULL_LEDGER is None:
+    raise FileNotFoundError(
+        "Full v3.1d evidence ledger not found."
+    )
+
+
+gold = pd.read_csv(
+    GOLD_STANDARD,
+    low_memory=False,
+)
+
+full = pd.read_csv(
+    FULL_LEDGER,
+    low_memory=False,
+)
+
+
+print("Gold standard:")
+print(GOLD_STANDARD)
+
+print("\nGold rows:", len(gold))
+
+print("\nFull ledger:")
+print(FULL_LEDGER)
+
+print("Full rows:", len(full))
+
+
+assert len(gold) == 450
+assert len(full) == 6818
+
+=== CELL 4 (code) ===
+# ============================================================
+# PHASE 5D → PHASE 5E DEVELOPMENT LABELS
+# ============================================================
+
+VALID_DEVELOPMENT_DECISIONS = {
+    "Accept",
+    "Correct",
+    "Reject",
+}
+
+
+gold["Reviewer_Decision"] = (
+    gold["Reviewer_Decision"]
+    .astype("string")
+    .str.strip()
+)
+
+
+development = gold.loc[
+    gold[
+        "Reviewer_Decision"
+    ].isin(
+        VALID_DEVELOPMENT_DECISIONS
+    )
+].copy()
+
+
+development[
+    "Gold_Valid"
+] = development[
+    "Reviewer_Decision"
+].isin(
+    [
+        "Accept",
+        "Correct",
+    ]
+)
+
+
+development[
+    "Gold_Exact"
+] = development[
+    "Reviewer_Decision"
+].eq(
+    "Accept"
+)
+
+
+development[
+    "Gold_Correction"
+] = development[
+    "Reviewer_Decision"
+].eq(
+    "Correct"
+)
+
+
+development[
+    "Gold_FP"
+] = development[
+    "Reviewer_Decision"
+].eq(
+    "Reject"
+)
+
+
+print(
+    "Development records:",
+    len(development)
+)
+
+print(
+    "Gold valid:",
+    int(
+        development[
+            "Gold_Valid"
+        ].sum()
+    )
+)
+
+print(
+    "Gold false positives:",
+    int(
+        development[
+            "Gold_FP"
+        ].sum()
+    )
+)
+
+print(
+    "Corrections:",
+    int(
+        development[
+            "Gold_Correction"
+        ].sum()
+    )
+)
+
+
+display(
+    development[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 5 (code) ===
+# ============================================================
+# PHASE 5E.1 — HELD-OUT FAILURE DIAGNOSIS
+# ============================================================
+
+from statsmodels.stats.proportion import proportion_confint
+
+
+def wilson(success, n):
+
+    if n == 0:
+        return (
+            np.nan,
+            np.nan,
+            np.nan,
+        )
+
+    p = success / n
+
+    low, high = proportion_confint(
+        success,
+        n,
+        method="wilson",
+    )
+
+    return (
+        float(p),
+        float(low),
+        float(high),
+    )
+
+
+diagnostic_rows = []
+
+
+for category, group in development.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+
+    n = len(group)
+
+    valid = int(
+        group[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    exact = int(
+        group[
+            "Gold_Exact"
+        ].sum()
+    )
+
+    corrected = int(
+        group[
+            "Gold_Correction"
+        ].sum()
+    )
+
+    rejected = int(
+        group[
+            "Gold_FP"
+        ].sum()
+    )
+
+
+    semantic_ppv, low, high = wilson(
+        valid,
+        n,
+    )
+
+
+    diagnostic_rows.append({
+
+        "Evidence_Category":
+            category,
+
+        "N":
+            n,
+
+        "Semantic_Valid_N":
+            valid,
+
+        "Exact_Accept_N":
+            exact,
+
+        "Correct_N":
+            corrected,
+
+        "Reject_N":
+            rejected,
+
+        "Semantic_PPV":
+            semantic_ppv,
+
+        "PPV_CI_Low":
+            low,
+
+        "PPV_CI_High":
+            high,
+
+        "Correction_Rate":
+            corrected / n,
+
+        "False_Positive_Rate":
+            rejected / n,
+    })
+
+
+category_diagnosis = pd.DataFrame(
+    diagnostic_rows
+).sort_values(
+    "Semantic_PPV"
+)
+
+
+display(
+    category_diagnosis
+)
+
+
+category_diagnosis.to_csv(
+    TABLE_DIR
+    / "01_Phase5D_Failure_By_Category.csv",
+    index=False,
+)
+
+=== CELL 6 (code) ===
+# ============================================================
+# PHASE 5E.2 — AST RELATION FEATURES
+# ============================================================
+
+AST_RESISTANCE = re.compile(
+    r"\b(?:"
+    r"resistant|resistance|non[- ]susceptible|"
+    r"nonsusceptible|reduced susceptibility|"
+    r"non[- ]sensitive"
+    r")\b",
+    re.I,
+)
+
+AST_SUSCEPTIBLE = re.compile(
+    r"\b(?:"
+    r"susceptible|susceptibility|sensitive"
+    r")\b",
+    re.I,
+)
+
+AST_INTERMEDIATE = re.compile(
+    r"\bintermediate\b",
+    re.I,
+)
+
+AST_MIC = re.compile(
+    r"\b(?:MIC|minimum inhibitory concentration)\b"
+    r"|"
+    r"(?:<=|>=|≤|≥|<|>)?\s*"
+    r"\d+(?:\.\d+)?\s*"
+    r"(?:mg/L|µg/mL|ug/mL)",
+    re.I,
+)
+
+AST_TEST = re.compile(
+    r"\b(?:"
+    r"antimicrobial susceptibility testing|AST|"
+    r"disk diffusion|disc diffusion|"
+    r"broth microdilution|agar dilution|"
+    r"Etest|VITEK|Phoenix|MicroScan"
+    r")\b",
+    re.I,
+)
+
+AST_TREATMENT_ONLY = re.compile(
+    r"\b(?:"
+    r"treated with|therapy|therapeutic|"
+    r"treatment with|administered|"
+    r"received|regimen|dose|dosing"
+    r")\b",
+    re.I,
+)
+
+AST_GENERAL_BACKGROUND = re.compile(
+    r"\b(?:"
+    r"last[- ]line antibiotic|drug of choice|"
+    r"used to treat|used for treatment|"
+    r"therapeutic option|recommended treatment"
+    r")\b",
+    re.I,
+)
+
+
+def canonical(value):
+
+    if pd.isna(value):
+        return ""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value)
+        .strip()
+        .casefold()
+    )
+
+
+def candidate_terms(value):
+
+    text = canonical(value)
+
+    if not text:
+        return []
+
+    return [
+        x.strip()
+        for x in re.split(
+            r"[;|,]",
+            text,
+        )
+        if x.strip()
+    ]
+
+
+def candidate_present(
+    candidate,
+    text,
+):
+
+    text = canonical(text)
+
+    return any(
+        term in text
+        for term in candidate_terms(
+            candidate
+        )
+    )
+
+
+def ast_features(row):
+
+    sentence = canonical(
+        row.get(
+            "Sentence_Text"
+        )
+    )
+
+    context = canonical(
+        row.get(
+            "Context_Text"
+        )
+    )
+
+    text = (
+        sentence
+        + " "
+        + context
+    )
+
+
+    return pd.Series({
+
+        "AST_Candidate_Present":
+            int(
+                candidate_present(
+                    row.get(
+                        "Candidate_Value"
+                    ),
+                    text,
+                )
+            ),
+
+        "AST_Resistance_Cue":
+            int(
+                bool(
+                    AST_RESISTANCE.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_Susceptibility_Cue":
+            int(
+                bool(
+                    AST_SUSCEPTIBLE.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_Intermediate_Cue":
+            int(
+                bool(
+                    AST_INTERMEDIATE.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_MIC_Cue":
+            int(
+                bool(
+                    AST_MIC.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_Test_Cue":
+            int(
+                bool(
+                    AST_TEST.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_Treatment_Cue":
+            int(
+                bool(
+                    AST_TREATMENT_ONLY.search(
+                        text
+                    )
+                )
+            ),
+
+        "AST_Background_Cue":
+            int(
+                bool(
+                    AST_GENERAL_BACKGROUND.search(
+                        text
+                    )
+                )
+            ),
+    })
+
+
+ast_dev = development.loc[
+    development[
+        "Evidence_Category"
+    ].eq(
+        "Antibiotic_AST"
+    )
+].copy()
+
+
+ast_feature_table = ast_dev.apply(
+    ast_features,
+    axis=1,
+)
+
+
+ast_diagnostic = pd.concat(
+    [
+        ast_dev.reset_index(
+            drop=True
+        ),
+        ast_feature_table.reset_index(
+            drop=True
+        ),
+    ],
+    axis=1,
+)
+
+
+display(
+    ast_diagnostic[
+        [
+            "Candidate_Value",
+            "Gold_Valid",
+            "Gold_Correction",
+            "AST_Resistance_Cue",
+            "AST_Susceptibility_Cue",
+            "AST_MIC_Cue",
+            "AST_Test_Cue",
+            "AST_Treatment_Cue",
+            "Sentence_Text",
+        ]
+    ].head(50)
+)
+
+
+ast_diagnostic.to_csv(
+    AUDIT_DIR
+    / "01_Antibiotic_AST_Error_Diagnosis.csv",
+    index=False,
+)
+
+=== CELL 7 (code) ===
+# ============================================================
+# RESISTANCE GENE RELATION FEATURES
+# ============================================================
+
+GENE_POSITIVE_ASSERTION = re.compile(
+    r"\b(?:"
+    r"carried|carry|carrying|"
+    r"harbored|harboured|harboring|harbouring|"
+    r"contained|possessed|"
+    r"detected|identified|found|"
+    r"encoded|positive for|"
+    r"produced|present in|"
+    r"bearing|borne"
+    r")\b",
+    re.I,
+)
+
+GENE_NEGATION = re.compile(
+    r"\b(?:"
+    r"not detected|no .* detected|"
+    r"absence of|negative for|"
+    r"did not carry|did not harbor|"
+    r"did not harbour|without"
+    r")\b",
+    re.I,
+)
+
+GENE_METHOD_ONLY = re.compile(
+    r"\b(?:"
+    r"screened for|screening for|"
+    r"tested for|PCR for|PCR detection of|"
+    r"primers? for|amplification of|"
+    r"assayed for|investigated for|"
+    r"searched for"
+    r")\b",
+    re.I,
+)
+
+GENE_BACKGROUND = re.compile(
+    r"\b(?:"
+    r"associated with resistance|"
+    r"genes such as|"
+    r"resistance genes including|"
+    r"known resistance gene"
+    r")\b",
+    re.I,
+)
+
+
+def gene_features(row):
+
+    sentence = canonical(
+        row.get(
+            "Sentence_Text"
+        )
+    )
+
+    context = canonical(
+        row.get(
+            "Context_Text"
+        )
+    )
+
+    text = sentence + " " + context
+
+
+    return pd.Series({
+
+        "Gene_Candidate_Present":
+            int(
+                candidate_present(
+                    row.get(
+                        "Candidate_Value"
+                    ),
+                    text,
+                )
+            ),
+
+        "Gene_Positive_Assertion":
+            int(
+                bool(
+                    GENE_POSITIVE_ASSERTION.search(
+                        text
+                    )
+                )
+            ),
+
+        "Gene_Negation":
+            int(
+                bool(
+                    GENE_NEGATION.search(
+                        text
+                    )
+                )
+            ),
+
+        "Gene_Method_Only":
+            int(
+                bool(
+                    GENE_METHOD_ONLY.search(
+                        text
+                    )
+                )
+            ),
+
+        "Gene_Background_Cue":
+            int(
+                bool(
+                    GENE_BACKGROUND.search(
+                        text
+                    )
+                )
+            ),
+    })
+
+
+gene_dev = development.loc[
+    development[
+        "Evidence_Category"
+    ].eq(
+        "Resistance_Gene"
+    )
+].copy()
+
+
+gene_feature_table = gene_dev.apply(
+    gene_features,
+    axis=1,
+)
+
+
+gene_diagnostic = pd.concat(
+    [
+        gene_dev.reset_index(
+            drop=True
+        ),
+        gene_feature_table.reset_index(
+            drop=True
+        ),
+    ],
+    axis=1,
+)
+
+
+gene_diagnostic.to_csv(
+    AUDIT_DIR
+    / "02_Resistance_Gene_Error_Diagnosis.csv",
+    index=False,
+)
+
+
+display(
+    gene_diagnostic[
+        [
+            "Candidate_Value",
+            "Gold_Valid",
+            "Gene_Positive_Assertion",
+            "Gene_Negation",
+            "Gene_Method_Only",
+            "Sentence_Text",
+        ]
+    ].head(50)
+)
+
+=== CELL 8 (code) ===
+# ============================================================
+# BUILD v3.2 FEATURE TABLE
+# ============================================================
+
+def num_series(
+    df,
+    column,
+    default=0.0,
+):
+
+    if column not in df.columns:
+
+        return pd.Series(
+            default,
+            index=df.index,
+            dtype=float,
+        )
+
+    return (
+        pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
+        .fillna(
+            default
+        )
+        .astype(float)
+    )
+
+
+def bool_series(
+    df,
+    column,
+):
+
+    if column not in df.columns:
+
+        return pd.Series(
+            0.0,
+            index=df.index,
+        )
+
+    return (
+        df[column]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+        .isin(
+            [
+                "true",
+                "1",
+                "yes",
+            ]
+        )
+        .astype(float)
+    )
+
+
+def make_v32_features(df):
+
+    out = df.copy()
+
+
+    out[
+        "Combined_Text"
+    ] = (
+        out[
+            "Candidate_Value"
+        ]
+        .fillna("")
+        .astype(str)
+        + " [SEP] "
+        + out[
+            "Sentence_Text"
+        ]
+        .fillna("")
+        .astype(str)
+        + " [CTX] "
+        + out[
+            "Context_Text"
+        ]
+        .fillna("")
+        .astype(str)
+    )
+
+
+    # Existing model information
+    out[
+        "Previous_Probability"
+    ] = num_series(
+        out,
+        "NLP_v31d_Probability",
+        0.50,
+    )
+
+
+    for column in [
+        "Has_Target_Anchor",
+        "Non_Target_Conflict",
+        "Negation_Flag",
+        "Assertion_Cue",
+        "Background_Cue",
+    ]:
+
+        out[column] = bool_series(
+            out,
+            column,
+        )
+
+
+    out[
+        "Candidate_In_Sentence"
+    ] = out.apply(
+        lambda r: int(
+            candidate_present(
+                r.get(
+                    "Candidate_Value"
+                ),
+                r.get(
+                    "Sentence_Text"
+                ),
+            )
+        ),
+        axis=1,
+    )
+
+
+    # Initialize explicit relation features
+    ast_columns = [
+        "AST_Candidate_Present",
+        "AST_Resistance_Cue",
+        "AST_Susceptibility_Cue",
+        "AST_Intermediate_Cue",
+        "AST_MIC_Cue",
+        "AST_Test_Cue",
+        "AST_Treatment_Cue",
+        "AST_Background_Cue",
+    ]
+
+    gene_columns = [
+        "Gene_Candidate_Present",
+        "Gene_Positive_Assertion",
+        "Gene_Negation",
+        "Gene_Method_Only",
+        "Gene_Background_Cue",
+    ]
+
+
+    for column in (
+        ast_columns
+        + gene_columns
+    ):
+
+        out[column] = 0
+
+
+    ast_mask = out[
+        "Evidence_Category"
+    ].eq(
+        "Antibiotic_AST"
+    )
+
+
+    if ast_mask.any():
+
+        ast_values = out.loc[
+            ast_mask
+        ].apply(
+            ast_features,
+            axis=1,
+        )
+
+        out.loc[
+            ast_mask,
+            ast_columns,
+        ] = ast_values.values
+
+
+    gene_mask = out[
+        "Evidence_Category"
+    ].eq(
+        "Resistance_Gene"
+    )
+
+
+    if gene_mask.any():
+
+        gene_values = out.loc[
+            gene_mask
+        ].apply(
+            gene_features,
+            axis=1,
+        )
+
+        out.loc[
+            gene_mask,
+            gene_columns,
+        ] = gene_values.values
+
+
+    return out
+
+
+dev32 = make_v32_features(
+    development
+)
+
+
+print(
+    "v3.2 development feature rows:",
+    len(dev32)
+)
+
+=== CELL 9 (code) ===
+# ============================================================
+# v3.2 MODEL DEFINITION
+# ============================================================
+
+from sklearn.compose import ColumnTransformer
+from sklearn.feature_extraction.text import (
+    TfidfVectorizer,
+)
+from sklearn.preprocessing import (
+    OneHotEncoder,
+    StandardScaler,
+)
+from sklearn.linear_model import (
+    LogisticRegression,
+)
+from sklearn.pipeline import Pipeline
+
+
+BASE_NUMERIC_FEATURES = [
+
+    "Previous_Probability",
+
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+    "Candidate_In_Sentence",
+]
+
+
+RELATION_NUMERIC_FEATURES = [
+
+    "AST_Candidate_Present",
+    "AST_Resistance_Cue",
+    "AST_Susceptibility_Cue",
+    "AST_Intermediate_Cue",
+    "AST_MIC_Cue",
+    "AST_Test_Cue",
+    "AST_Treatment_Cue",
+    "AST_Background_Cue",
+
+    "Gene_Candidate_Present",
+    "Gene_Positive_Assertion",
+    "Gene_Negation",
+    "Gene_Method_Only",
+    "Gene_Background_Cue",
+]
+
+
+ALL_NUMERIC_FEATURES = (
+    BASE_NUMERIC_FEATURES
+    + RELATION_NUMERIC_FEATURES
+)
+
+
+CATEGORICAL_FEATURES = [
+    "Evidence_Category",
+]
+
+
+def build_model(
+    numeric_features,
+    use_text=True,
+):
+
+    transformers = []
+
+
+    if use_text:
+
+        transformers.append(
+            (
+                "text",
+                TfidfVectorizer(
+                    lowercase=True,
+                    ngram_range=(1, 2),
+                    min_df=2,
+                    max_features=12000,
+                    sublinear_tf=True,
+                ),
+                "Combined_Text",
+            )
+        )
+
+
+    transformers.append(
+        (
+            "category",
+            OneHotEncoder(
+                handle_unknown="ignore"
+            ),
+            CATEGORICAL_FEATURES,
+        )
+    )
+
+
+    if numeric_features:
+
+        transformers.append(
+            (
+                "numeric",
+                StandardScaler(),
+                numeric_features,
+            )
+        )
+
+
+    preprocessor = ColumnTransformer(
+        transformers=transformers,
+        remainder="drop",
+    )
+
+
+    classifier = LogisticRegression(
+        max_iter=5000,
+        class_weight="balanced",
+        solver="liblinear",
+        random_state=CONFIG[
+            "random_seed"
+        ],
+    )
+
+
+    return Pipeline([
+        (
+            "preprocessor",
+            preprocessor,
+        ),
+        (
+            "classifier",
+            classifier,
+        ),
+    ])
+
+=== CELL 10 (code) ===
+# ============================================================
+# GROUPED NESTED CV — v3.2
+# ============================================================
+
+from sklearn.model_selection import (
+    GroupKFold,
+)
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+)
+
+
+X_dev = dev32.copy()
+
+y_dev = (
+    dev32[
+        "Gold_Valid"
+    ]
+    .astype(int)
+)
+
+
+groups = (
+    dev32[
+        "PMID"
+    ]
+    .fillna(
+        dev32[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+
+outer_splits = min(
+    CONFIG[
+        "outer_folds"
+    ],
+    groups.nunique(),
+)
+
+
+outer_cv = GroupKFold(
+    n_splits=outer_splits
+)
+
+
+C_VALUES = [
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+]
+
+
+oof_probability = np.full(
+    len(dev32),
+    np.nan,
+)
+
+
+outer_records = []
+
+
+for outer_fold, (
+    train_idx,
+    test_idx,
+) in enumerate(
+    outer_cv.split(
+        X_dev,
+        y_dev,
+        groups,
+    ),
+    start=1,
+):
+
+    X_train = X_dev.iloc[
+        train_idx
+    ]
+
+    y_train = y_dev.iloc[
+        train_idx
+    ]
+
+    g_train = groups.iloc[
+        train_idx
+    ]
+
+
+    X_test = X_dev.iloc[
+        test_idx
+    ]
+
+    y_test = y_dev.iloc[
+        test_idx
+    ]
+
+
+    # ----------------------------------------
+    # INNER GROUPED CV
+    # ----------------------------------------
+
+    inner_splits = min(
+        CONFIG[
+            "inner_folds"
+        ],
+        g_train.nunique(),
+    )
+
+
+    inner_cv = GroupKFold(
+        n_splits=inner_splits
+    )
+
+
+    c_scores = []
+
+
+    for C in C_VALUES:
+
+        inner_predictions = np.full(
+            len(
+                X_train
+            ),
+            np.nan,
+        )
+
+
+        for inner_train, inner_valid in inner_cv.split(
+            X_train,
+            y_train,
+            g_train,
+        ):
+
+            model = build_model(
+                ALL_NUMERIC_FEATURES,
+                use_text=True,
+            )
+
+            model.set_params(
+                classifier__C=C
+            )
+
+
+            model.fit(
+                X_train.iloc[
+                    inner_train
+                ],
+                y_train.iloc[
+                    inner_train
+                ],
+            )
+
+
+            inner_predictions[
+                inner_valid
+            ] = model.predict_proba(
+                X_train.iloc[
+                    inner_valid
+                ]
+            )[:, 1]
+
+
+        if np.isnan(
+            inner_predictions
+        ).any():
+
+            continue
+
+
+        if y_train.nunique() >= 2:
+
+            score = roc_auc_score(
+                y_train,
+                inner_predictions,
+            )
+
+        else:
+
+            score = -np.inf
+
+
+        c_scores.append(
+            (
+                C,
+                score,
+            )
+        )
+
+
+    best_C = sorted(
+        c_scores,
+        key=lambda x: x[1],
+        reverse=True,
+    )[0][0]
+
+
+    final_fold_model = build_model(
+        ALL_NUMERIC_FEATURES,
+        use_text=True,
+    )
+
+    final_fold_model.set_params(
+        classifier__C=best_C
+    )
+
+
+    final_fold_model.fit(
+        X_train,
+        y_train,
+    )
+
+
+    probability = (
+        final_fold_model
+        .predict_proba(
+            X_test
+        )[:, 1]
+    )
+
+
+    oof_probability[
+        test_idx
+    ] = probability
+
+
+    fold_auc = (
+        roc_auc_score(
+            y_test,
+            probability,
+        )
+        if y_test.nunique() >= 2
+        else np.nan
+    )
+
+
+    outer_records.append({
+
+        "Outer_Fold":
+            outer_fold,
+
+        "Best_C":
+            best_C,
+
+        "Test_N":
+            len(test_idx),
+
+        "ROC_AUC":
+            fold_auc,
+
+        "Brier":
+            brier_score_loss(
+                y_test,
+                probability,
+            ),
+    })
+
+
+assert not np.isnan(
+    oof_probability
+).any()
+
+
+dev32[
+    "NLP_v32_OOF_Probability"
+] = oof_probability
+
+
+outer_results = pd.DataFrame(
+    outer_records
+)
+
+
+display(
+    outer_results
+)
+
+
+print(
+    "\nOverall grouped nested-CV ROC-AUC:",
+    round(
+        roc_auc_score(
+            y_dev,
+            oof_probability,
+        ),
+        4,
+    )
+)
+
+
+print(
+    "Overall PR-AUC:",
+    round(
+        average_precision_score(
+            y_dev,
+            oof_probability,
+        ),
+        4,
+    )
+)
+
+
+print(
+    "Brier:",
+    round(
+        brier_score_loss(
+            y_dev,
+            oof_probability,
+        ),
+        4,
+    )
+)
+
+
+outer_results.to_csv(
+    TABLE_DIR
+    / "02_v32_Nested_CV_Folds.csv",
+    index=False,
+)
+
+
+dev32.to_csv(
+    AUDIT_DIR
+    / "03_v32_Development_OOF_Predictions.csv",
+    index=False,
+)
+
+=== CELL 11 (code) ===
+# ============================================================
+# ABLATION ANALYSIS
+# ============================================================
+
+ABLATIONS = {
+
+    "Full_v32":
+        {
+            "numeric":
+                ALL_NUMERIC_FEATURES,
+            "text":
+                True,
+        },
+
+    "No_Relation_Features":
+        {
+            "numeric":
+                BASE_NUMERIC_FEATURES,
+            "text":
+                True,
+        },
+
+    "No_Text":
+        {
+            "numeric":
+                ALL_NUMERIC_FEATURES,
+            "text":
+                False,
+        },
+
+    "Relation_Only":
+        {
+            "numeric":
+                RELATION_NUMERIC_FEATURES,
+            "text":
+                False,
+        },
+
+    "Previous_Model_Only":
+        {
+            "numeric":
+                [
+                    "Previous_Probability"
+                ],
+            "text":
+                False,
+        },
+}
+
+
+ablation_rows = []
+
+
+ablation_cv = GroupKFold(
+    n_splits=outer_splits
+)
+
+
+for name, settings in ABLATIONS.items():
+
+    probs = np.full(
+        len(dev32),
+        np.nan,
+    )
+
+
+    for train_idx, test_idx in ablation_cv.split(
+        X_dev,
+        y_dev,
+        groups,
+    ):
+
+        model = build_model(
+            settings[
+                "numeric"
+            ],
+            use_text=settings[
+                "text"
+            ],
+        )
+
+
+        model.fit(
+            X_dev.iloc[
+                train_idx
+            ],
+            y_dev.iloc[
+                train_idx
+            ],
+        )
+
+
+        probs[
+            test_idx
+        ] = model.predict_proba(
+            X_dev.iloc[
+                test_idx
+            ]
+        )[:, 1]
+
+
+    auc = roc_auc_score(
+        y_dev,
+        probs,
+    )
+
+
+    pr_auc = average_precision_score(
+        y_dev,
+        probs,
+    )
+
+
+    brier = brier_score_loss(
+        y_dev,
+        probs,
+    )
+
+
+    ablation_rows.append({
+
+        "Model":
+            name,
+
+        "ROC_AUC":
+            auc,
+
+        "PR_AUC":
+            pr_auc,
+
+        "Brier":
+            brier,
+    })
+
+
+ablation = pd.DataFrame(
+    ablation_rows
+).sort_values(
+    "ROC_AUC",
+    ascending=False,
+)
+
+
+display(
+    ablation
+)
+
+
+ablation.to_csv(
+    TABLE_DIR
+    / "03_v32_Ablation_Analysis.csv",
+    index=False,
+)
+
+=== CELL 12 (code) ===
+# ============================================================
+# v3.2 CATEGORY DISCRIMINATION
+# ============================================================
+
+category_model_rows = []
+
+
+for category, group in dev32.groupby(
+    "Evidence_Category"
+):
+
+    if len(group) < 5:
+        continue
+
+
+    y = group[
+        "Gold_Valid"
+    ].astype(int)
+
+
+    p = group[
+        "NLP_v32_OOF_Probability"
+    ]
+
+
+    category_model_rows.append({
+
+        "Evidence_Category":
+            category,
+
+        "N":
+            len(group),
+
+        "Valid_N":
+            int(
+                y.sum()
+            ),
+
+        "Invalid_N":
+            int(
+                (
+                    1 - y
+                ).sum()
+            ),
+
+        "ROC_AUC":
+            (
+                roc_auc_score(
+                    y,
+                    p,
+                )
+                if y.nunique() >= 2
+                else np.nan
+            ),
+
+        "Brier":
+            brier_score_loss(
+                y,
+                p,
+            ),
+    })
+
+
+category_model_performance = (
+    pd.DataFrame(
+        category_model_rows
+    )
+)
+
+
+display(
+    category_model_performance
+)
+
+
+category_model_performance.to_csv(
+    TABLE_DIR
+    / "04_v32_Category_Discrimination.csv",
+    index=False,
+)
+
+=== CELL 13 (code) ===
+# ============================================================
+# v3.2 CATEGORY-SPECIFIC AUTO THRESHOLD OPTIMIZATION
+# ============================================================
+
+THRESHOLD_GRID = np.round(
+    np.arange(
+        0.50,
+        0.991,
+        0.01,
+    ),
+    2,
+)
+
+
+threshold_rows = []
+selected_rows = []
+
+
+# Only categories with plausible automation.
+# Context-dependent categories remain manual.
+candidate_categories = sorted(
+    set(
+        dev32[
+            "Evidence_Category"
+        ].unique()
+    )
+    - set(
+        CONFIG[
+            "manual_only_categories"
+        ]
+    )
+)
+
+
+for category in candidate_categories:
+
+    group = dev32.loc[
+        dev32[
+            "Evidence_Category"
+        ].eq(category)
+    ].copy()
+
+
+    for threshold in THRESHOLD_GRID:
+
+        retained = group.loc[
+            group[
+                "NLP_v32_OOF_Probability"
+            ].ge(
+                threshold
+            )
+        ]
+
+
+        n = len(
+            retained
+        )
+
+
+        if n == 0:
+            continue
+
+
+        valid = int(
+            retained[
+                "Gold_Valid"
+            ].sum()
+        )
+
+
+        ppv = (
+            valid / n
+        )
+
+
+        category_valid_total = int(
+            group[
+                "Gold_Valid"
+            ].sum()
+        )
+
+
+        capture = (
+            valid
+            / category_valid_total
+            if category_valid_total
+            else np.nan
+        )
+
+
+        threshold_rows.append({
+
+            "Evidence_Category":
+                category,
+
+            "Threshold":
+                threshold,
+
+            "Auto_N":
+                n,
+
+            "Auto_Valid_N":
+                valid,
+
+            "Auto_Invalid_N":
+                n - valid,
+
+            "Auto_PPV":
+                ppv,
+
+            "Valid_Capture":
+                capture,
+        })
+
+
+threshold_search = pd.DataFrame(
+    threshold_rows
+)
+
+
+for category in candidate_categories:
+
+    category_search = (
+        threshold_search.loc[
+            threshold_search[
+                "Evidence_Category"
+            ].eq(category)
+        ]
+        .copy()
+    )
+
+
+    eligible = category_search.loc[
+
+        category_search[
+            "Auto_PPV"
+        ].ge(
+            CONFIG[
+                "target_ppv"
+            ]
+        )
+
+        &
+
+        category_search[
+            "Auto_N"
+        ].ge(
+            CONFIG[
+                "minimum_auto_records_per_category"
+            ]
+        )
+    ]
+
+
+    if eligible.empty:
+
+        selected_rows.append({
+
+            "Evidence_Category":
+                category,
+
+            "Selected_Threshold":
+                np.nan,
+
+            "Development_Auto_N":
+                0,
+
+            "Development_PPV":
+                np.nan,
+
+            "Development_Valid_Capture":
+                0.0,
+
+            "Automation_Status":
+                "Manual_Only",
+        })
+
+        continue
+
+
+    selected = (
+        eligible
+        .sort_values(
+            [
+                "Valid_Capture",
+                "Auto_PPV",
+                "Auto_N",
+                "Threshold",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+                True,
+            ],
+        )
+        .iloc[0]
+    )
+
+
+    selected_rows.append({
+
+        "Evidence_Category":
+            category,
+
+        "Selected_Threshold":
+            float(
+                selected[
+                    "Threshold"
+                ]
+            ),
+
+        "Development_Auto_N":
+            int(
+                selected[
+                    "Auto_N"
+                ]
+            ),
+
+        "Development_PPV":
+            float(
+                selected[
+                    "Auto_PPV"
+                ]
+            ),
+
+        "Development_Valid_Capture":
+            float(
+                selected[
+                    "Valid_Capture"
+                ]
+            ),
+
+        "Automation_Status":
+            "Auto_Eligible",
+    })
+
+
+v32_policy = pd.DataFrame(
+    selected_rows
+)
+
+
+display(
+    v32_policy
+)
+
+
+threshold_search.to_csv(
+    TABLE_DIR
+    / "05_v32_Threshold_Search.csv",
+    index=False,
+)
+
+
+v32_policy.to_csv(
+    TABLE_DIR
+    / "06_v32_Frozen_Category_Policy.csv",
+    index=False,
+)
+
+
+threshold_map_v32 = dict(
+    zip(
+        v32_policy.loc[
+            v32_policy[
+                "Automation_Status"
+            ].eq(
+                "Auto_Eligible"
+            ),
+            "Evidence_Category",
+        ],
+
+        v32_policy.loc[
+            v32_policy[
+                "Automation_Status"
+            ].eq(
+                "Auto_Eligible"
+            ),
+            "Selected_Threshold",
+        ],
+    )
+)
+
+
+print(
+    "\nFrozen v3.2 auto thresholds:"
+)
+
+print(
+    threshold_map_v32
+)
+
+=== CELL 14 (code) ===
+# ============================================================
+# v3.2 DEVELOPMENT SELECTIVE POLICY
+# ============================================================
+
+def dev_v32_decision(row):
+
+    category = row[
+        "Evidence_Category"
+    ]
+
+
+    if (
+        category
+        not in threshold_map_v32
+    ):
+        return "Manual_Review"
+
+
+    threshold = (
+        threshold_map_v32[
+            category
+        ]
+    )
+
+
+    if (
+        row[
+            "NLP_v32_OOF_Probability"
+        ]
+        >= threshold
+    ):
+
+        return "Auto_Retain"
+
+
+    return "Manual_Review"
+
+
+dev32[
+    "NLP_v32_Development_Decision"
+] = dev32.apply(
+    dev_v32_decision,
+    axis=1,
+)
+
+
+auto_dev = dev32.loc[
+    dev32[
+        "NLP_v32_Development_Decision"
+    ].eq(
+        "Auto_Retain"
+    )
+]
+
+
+manual_dev = dev32.loc[
+    dev32[
+        "NLP_v32_Development_Decision"
+    ].eq(
+        "Manual_Review"
+    )
+]
+
+
+AUTO_VALID = int(
+    auto_dev[
+        "Gold_Valid"
+    ].sum()
+)
+
+
+AUTO_INVALID = (
+    len(auto_dev)
+    - AUTO_VALID
+)
+
+
+AUTO_PPV = (
+    AUTO_VALID
+    / len(auto_dev)
+    if len(auto_dev)
+    else np.nan
+)
+
+
+TOTAL_VALID = int(
+    dev32[
+        "Gold_Valid"
+    ].sum()
+)
+
+
+AUTO_VALID_CAPTURE = (
+    AUTO_VALID
+    / TOTAL_VALID
+    if TOTAL_VALID
+    else np.nan
+)
+
+
+print(
+    "Auto retained:",
+    len(auto_dev)
+)
+
+print(
+    "Auto valid:",
+    AUTO_VALID
+)
+
+print(
+    "Auto invalid:",
+    AUTO_INVALID
+)
+
+print(
+    "Development Auto PPV:",
+    round(
+        AUTO_PPV,
+        4,
+    )
+)
+
+print(
+    "Automatic valid capture:",
+    round(
+        AUTO_VALID_CAPTURE,
+        4,
+    )
+)
+
+print(
+    "Manual review:",
+    len(manual_dev)
+)
+
+=== CELL 15 (code) ===
+# ============================================================
+# GROUPED BOOTSTRAP OF v3.2 DEVELOPMENT POLICY
+# ============================================================
+
+rng = np.random.default_rng(
+    CONFIG[
+        "random_seed"
+    ]
+)
+
+
+boot = dev32.copy()
+
+
+boot[
+    "_Group"
+] = (
+    boot[
+        "PMID"
+    ]
+    .fillna(
+        boot[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+
+unique_groups = boot[
+    "_Group"
+].unique()
+
+
+bootstrap_rows = []
+
+
+for iteration in range(
+    CONFIG[
+        "bootstrap_iterations"
+    ]
+):
+
+    sampled_groups = rng.choice(
+        unique_groups,
+        size=len(
+            unique_groups
+        ),
+        replace=True,
+    )
+
+
+    pieces = []
+
+
+    for draw, group_id in enumerate(
+        sampled_groups
+    ):
+
+        part = boot.loc[
+            boot[
+                "_Group"
+            ].eq(
+                group_id
+            )
+        ].copy()
+
+        part[
+            "_Draw"
+        ] = draw
+
+        pieces.append(
+            part
+        )
+
+
+    sample = pd.concat(
+        pieces,
+        ignore_index=True,
+    )
+
+
+    auto = sample.loc[
+        sample[
+            "NLP_v32_Development_Decision"
+        ].eq(
+            "Auto_Retain"
+        )
+    ]
+
+
+    if len(auto) == 0:
+        continue
+
+
+    ppv = (
+        auto[
+            "Gold_Valid"
+        ].mean()
+    )
+
+
+    valid_capture = (
+        auto[
+            "Gold_Valid"
+        ].sum()
+        /
+        sample[
+            "Gold_Valid"
+        ].sum()
+    )
+
+
+    bootstrap_rows.append({
+
+        "Iteration":
+            iteration,
+
+        "Auto_PPV":
+            ppv,
+
+        "Automatic_Valid_Capture":
+            valid_capture,
+
+        "Auto_N":
+            len(auto),
+    })
+
+
+bootstrap_v32 = pd.DataFrame(
+    bootstrap_rows
+)
+
+
+bootstrap_summary = pd.DataFrame([
+
+    {
+        "Metric":
+            "Auto_PPV",
+
+        "Point_Estimate":
+            AUTO_PPV,
+
+        "CI_Low":
+            bootstrap_v32[
+                "Auto_PPV"
+            ].quantile(
+                0.025
+            ),
+
+        "CI_High":
+            bootstrap_v32[
+                "Auto_PPV"
+            ].quantile(
+                0.975
+            ),
+    },
+
+    {
+        "Metric":
+            "Automatic_Valid_Capture",
+
+        "Point_Estimate":
+            AUTO_VALID_CAPTURE,
+
+        "CI_Low":
+            bootstrap_v32[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.025
+            ),
+
+        "CI_High":
+            bootstrap_v32[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.975
+            ),
+    },
+])
+
+
+display(
+    bootstrap_summary
+)
+
+
+bootstrap_summary.to_csv(
+    TABLE_DIR
+    / "07_v32_Bootstrap_Stability.csv",
+    index=False,
+)
+
+=== CELL 16 (code) ===
+# ============================================================
+# FIT FINAL v3.2 MODEL
+# ============================================================
+
+# Choose the median best C across nested folds.
+FINAL_C = float(
+    outer_results[
+        "Best_C"
+    ].median()
+)
+
+
+print(
+    "Final logistic-regression C:",
+    FINAL_C
+)
+
+
+v32_model = build_model(
+    ALL_NUMERIC_FEATURES,
+    use_text=True,
+)
+
+
+v32_model.set_params(
+    classifier__C=FINAL_C
+)
+
+
+v32_model.fit(
+    dev32,
+    y_dev,
+)
+
+
+print(
+    "PASS: final v3.2 model fitted."
+)
+
+=== CELL 17 (code) ===
+# ============================================================
+# FULL-CORPUS v3.2 APPLICATION
+# ============================================================
+
+# Standardize column name expected by the feature builder
+if (
+    "Candidate_Value"
+    not in full.columns
+):
+
+    full[
+        "Candidate_Value"
+    ] = full[
+        "Matched_Terms"
+    ]
+
+
+full32 = make_v32_features(
+    full
+)
+
+
+full32[
+    "NLP_v32_Probability"
+] = v32_model.predict_proba(
+    full32
+)[:, 1]
+
+
+assert full32[
+    "NLP_v32_Probability"
+].between(
+    0,
+    1,
+).all()
+
+
+print(
+    "Probability range:",
+    round(
+        full32[
+            "NLP_v32_Probability"
+        ].min(),
+        4,
+    ),
+    "to",
+    round(
+        full32[
+            "NLP_v32_Probability"
+        ].max(),
+        4,
+    ),
+)
+
+=== CELL 18 (code) ===
+# ============================================================
+# FULL v3.2 SELECTIVE POLICY
+# ============================================================
+
+def full_v32_decision(row):
+
+    category = row[
+        "Evidence_Category"
+    ]
+
+
+    if (
+        category
+        not in threshold_map_v32
+    ):
+
+        return "Manual_Review"
+
+
+    threshold = float(
+        threshold_map_v32[
+            category
+        ]
+    )
+
+
+    if (
+        row[
+            "NLP_v32_Probability"
+        ]
+        >= threshold
+    ):
+
+        return "Auto_Retain"
+
+
+    return "Manual_Review"
+
+
+full32[
+    "NLP_v32_Decision"
+] = full32.apply(
+    full_v32_decision,
+    axis=1,
+)
+
+
+full32[
+    "NLP_v32_Category_Threshold"
+] = full32[
+    "Evidence_Category"
+].map(
+    threshold_map_v32
+)
+
+
+decision_counts = (
+    full32[
+        "NLP_v32_Decision"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Decision"
+    )
+    .reset_index(
+        name="Evidence_Rows"
+    )
+)
+
+
+display(
+    decision_counts
+)
+
+
+category_decisions = (
+    full32
+    .groupby(
+        [
+            "Evidence_Category",
+            "NLP_v32_Decision",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Evidence_Rows"
+    )
+)
+
+
+display(
+    category_decisions
+)
+
+=== CELL 19 (code) ===
+# ============================================================
+# PHASE 5F INDEPENDENCE PROTECTION
+# ============================================================
+
+exposed_ids = set(
+    gold[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .dropna()
+    .astype(str)
+)
+
+
+print(
+    "Previously reviewed Phase 5D evidence IDs:",
+    len(exposed_ids)
+)
+
+
+full32[
+    "Previously_Reviewed_Phase5D"
+] = (
+    full32[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .astype(str)
+    .isin(
+        exposed_ids
+    )
+)
+
+
+fresh32 = full32.loc[
+    ~full32[
+        "Previously_Reviewed_Phase5D"
+    ]
+].copy()
+
+
+print(
+    "Fresh Phase 5F eligible evidence:",
+    len(fresh32)
+)
+
+
+assert not fresh32[
+    "Phase4_v3_Evidence_ID"
+].astype(str).isin(
+    exposed_ids
+).any()
+
+
+print(
+    "PASS: no Phase 5D records remain in the Phase 5F sampling pool."
+)
+
+=== CELL 20 (code) ===
+# ============================================================
+# EXPORT v3.2 EVIDENCE LAYERS
+# ============================================================
+
+full32.to_csv(
+    PHASE5E_DIR
+    / "01_Phase4_NLP_v32_All_Evidence.csv",
+    index=False,
+)
+
+
+full32.loc[
+    full32[
+        "NLP_v32_Decision"
+    ].eq(
+        "Auto_Retain"
+    )
+].to_csv(
+    PHASE5E_DIR
+    / "02_Phase4_NLP_v32_Auto_Retained.csv",
+    index=False,
+)
+
+
+full32.loc[
+    full32[
+        "NLP_v32_Decision"
+    ].eq(
+        "Manual_Review"
+    )
+].to_csv(
+    PHASE5E_DIR
+    / "03_Phase4_NLP_v32_Manual_Review.csv",
+    index=False,
+)
+
+
+print(
+    "PASS: v3.2 evidence layers exported."
+)
+
+=== CELL 21 (code) ===
+# ============================================================
+# PHASE 5F — NEW UNTOUCHED AUTO-RETAINED SAMPLE
+# ============================================================
+
+AUTO_TARGET = CONFIG[
+    "heldout_auto_target"
+]
+
+
+fresh_auto = fresh32.loc[
+    fresh32[
+        "NLP_v32_Decision"
+    ].eq(
+        "Auto_Retain"
+    )
+].copy()
+
+
+print(
+    "Fresh auto-retained pool:",
+    len(fresh_auto)
+)
+
+
+if len(fresh_auto) == 0:
+
+    raise RuntimeError(
+        "v3.2 has no fresh auto-retained evidence. "
+        "Do not generate Phase 5F."
+    )
+
+
+category_counts = (
+    fresh_auto[
+        "Evidence_Category"
+    ]
+    .value_counts()
+)
+
+
+auto_parts = []
+
+
+for i, (
+    category,
+    count,
+) in enumerate(
+    category_counts.items()
+):
+
+    group = fresh_auto.loc[
+        fresh_auto[
+            "Evidence_Category"
+        ].eq(category)
+    ]
+
+
+    proportional = int(
+        round(
+            AUTO_TARGET
+            * len(group)
+            / len(fresh_auto)
+        )
+    )
+
+
+    # Ensure reasonable representation
+    n = min(
+        len(group),
+        max(
+            30,
+            proportional,
+        )
+    )
+
+
+    auto_parts.append(
+        group.sample(
+            n=n,
+            random_state=(
+                CONFIG[
+                    "random_seed"
+                ]
+                + i
+            ),
+        )
+    )
+
+
+phase5f_auto = (
+    pd.concat(
+        auto_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+)
+
+
+if len(
+    phase5f_auto
+) > AUTO_TARGET:
+
+    phase5f_auto = (
+        phase5f_auto
+        .sample(
+            n=AUTO_TARGET,
+            random_state=CONFIG[
+                "random_seed"
+            ],
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+print(
+    "Phase 5F primary auto sample:",
+    len(phase5f_auto)
+)
+
+
+display(
+    phase5f_auto[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 22 (code) ===
+# ============================================================
+# PHASE 5F — NEW UNTOUCHED AUTO-RETAINED SAMPLE
+# ============================================================
+
+AUTO_TARGET = CONFIG[
+    "heldout_auto_target"
+]
+
+
+fresh_auto = fresh32.loc[
+    fresh32[
+        "NLP_v32_Decision"
+    ].eq(
+        "Auto_Retain"
+    )
+].copy()
+
+
+print(
+    "Fresh auto-retained pool:",
+    len(fresh_auto)
+)
+
+
+if len(fresh_auto) == 0:
+
+    raise RuntimeError(
+        "v3.2 has no fresh auto-retained evidence. "
+        "Do not generate Phase 5F."
+    )
+
+
+category_counts = (
+    fresh_auto[
+        "Evidence_Category"
+    ]
+    .value_counts()
+)
+
+
+auto_parts = []
+
+
+for i, (
+    category,
+    count,
+) in enumerate(
+    category_counts.items()
+):
+
+    group = fresh_auto.loc[
+        fresh_auto[
+            "Evidence_Category"
+        ].eq(category)
+    ]
+
+
+    proportional = int(
+        round(
+            AUTO_TARGET
+            * len(group)
+            / len(fresh_auto)
+        )
+    )
+
+
+    # Ensure reasonable representation
+    n = min(
+        len(group),
+        max(
+            30,
+            proportional,
+        )
+    )
+
+
+    auto_parts.append(
+        group.sample(
+            n=n,
+            random_state=(
+                CONFIG[
+                    "random_seed"
+                ]
+                + i
+            ),
+        )
+    )
+
+
+phase5f_auto = (
+    pd.concat(
+        auto_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+)
+
+
+if len(
+    phase5f_auto
+) > AUTO_TARGET:
+
+    phase5f_auto = (
+        phase5f_auto
+        .sample(
+            n=AUTO_TARGET,
+            random_state=CONFIG[
+                "random_seed"
+            ],
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+print(
+    "Phase 5F primary auto sample:",
+    len(phase5f_auto)
+)
+
+
+display(
+    phase5f_auto[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 23 (code) ===
+# ============================================================
+# RECOVER / REBUILD PHASE 5F MANUAL ABSTENTION SAMPLE
+# ============================================================
+
+import pandas as pd
+import numpy as np
+
+# ------------------------------------------------------------
+# Check prerequisite full fresh v3.2 pool
+# ------------------------------------------------------------
+
+required_objects = [
+    "fresh32",
+    "CONFIG",
+]
+
+missing_objects = [
+    name
+    for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise RuntimeError(
+        "Missing prerequisite object(s): "
+        + ", ".join(missing_objects)
+        + "\nRe-run the Phase 5F independence-protection cell first."
+    )
+
+
+# ------------------------------------------------------------
+# Rebuild fresh manual-review pool
+# ------------------------------------------------------------
+
+fresh_manual = (
+    fresh32.loc[
+        fresh32[
+            "NLP_v32_Decision"
+        ].eq(
+            "Manual_Review"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+print(
+    "Fresh manual-review pool:",
+    f"{len(fresh_manual):,}"
+)
+
+
+if fresh_manual.empty:
+    raise RuntimeError(
+        "No fresh Manual_Review records are available "
+        "for Phase 5F abstention sampling."
+    )
+
+
+# ------------------------------------------------------------
+# Sampling target
+# ------------------------------------------------------------
+
+MANUAL_TARGET = int(
+    CONFIG.get(
+        "heldout_manual_target",
+        150,
+    )
+)
+
+
+# ------------------------------------------------------------
+# Stratified sampling by evidence category
+# ------------------------------------------------------------
+
+manual_parts = []
+
+categories = list(
+    fresh_manual.groupby(
+        "Evidence_Category",
+        dropna=False,
+    )
+)
+
+
+for i, (
+    category,
+    group,
+) in enumerate(categories):
+
+    # proportional allocation
+    proportional_n = int(
+        round(
+            MANUAL_TARGET
+            * len(group)
+            / len(fresh_manual)
+        )
+    )
+
+    # retain at least a small representation
+    sample_n = min(
+        len(group),
+        max(
+            5,
+            proportional_n,
+        ),
+    )
+
+    if sample_n <= 0:
+        continue
+
+    sampled = group.sample(
+        n=sample_n,
+        random_state=(
+            int(
+                CONFIG.get(
+                    "random_seed",
+                    20260811,
+                )
+            )
+            + 1000
+            + i
+        ),
+    )
+
+    manual_parts.append(
+        sampled
+    )
+
+
+if not manual_parts:
+    raise RuntimeError(
+        "Failed to generate Phase 5F manual sample."
+    )
+
+
+phase5f_manual = (
+    pd.concat(
+        manual_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+    .reset_index(drop=True)
+)
+
+
+# ------------------------------------------------------------
+# Trim to exact target if oversampled
+# ------------------------------------------------------------
+
+if len(phase5f_manual) > MANUAL_TARGET:
+
+    phase5f_manual = (
+        phase5f_manual.sample(
+            n=MANUAL_TARGET,
+            random_state=(
+                int(
+                    CONFIG.get(
+                        "random_seed",
+                        20260811,
+                    )
+                )
+                + 9999
+            ),
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ------------------------------------------------------------
+# QC
+# ------------------------------------------------------------
+
+assert (
+    phase5f_manual[
+        "NLP_v32_Decision"
+    ]
+    .eq(
+        "Manual_Review"
+    )
+    .all()
+)
+
+assert (
+    phase5f_manual[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .is_unique
+)
+
+if (
+    "Previously_Reviewed_Phase5D"
+    in phase5f_manual.columns
+):
+    assert not (
+        phase5f_manual[
+            "Previously_Reviewed_Phase5D"
+        ]
+        .fillna(False)
+        .astype(bool)
+        .any()
+    )
+
+
+print(
+    "\nPhase 5F abstention audit:",
+    f"{len(phase5f_manual):,}"
+)
+
+
+print(
+    "\nCategory distribution:"
+)
+
+display(
+    phase5f_manual[
+        "Evidence_Category"
+    ]
+    .value_counts(
+        dropna=False
+    )
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+
+print(
+    "\nPASS: phase5f_manual rebuilt successfully."
+)
+
+=== CELL 24 (code) ===
+# ============================================================
+# PHASE 5F SAMPLE PREREQUISITE CHECK
+# ============================================================
+
+for name in [
+    "phase5f_auto",
+    "phase5f_manual",
+]:
+    if name not in globals():
+        raise RuntimeError(
+            f"{name} is missing."
+        )
+
+
+print(
+    "Primary auto sample:",
+    len(phase5f_auto)
+)
+
+print(
+    "Manual abstention sample:",
+    len(phase5f_manual)
+)
+
+
+assert (
+    phase5f_auto[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .is_unique
+)
+
+assert (
+    phase5f_manual[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .is_unique
+)
+
+
+# Ensure the same evidence row is not in both strata
+overlap = set(
+    phase5f_auto[
+        "Phase4_v3_Evidence_ID"
+    ].astype(str)
+) & set(
+    phase5f_manual[
+        "Phase4_v3_Evidence_ID"
+    ].astype(str)
+)
+
+
+print(
+    "Overlap between auto and manual samples:",
+    len(overlap)
+)
+
+assert len(overlap) == 0
+
+
+print(
+    "\nPASS: Phase 5F samples are ready for workbook generation."
+)
+
+=== CELL 25 (code) ===
+# ============================================================
+# PHASE 5F REVIEW WORKBOOK
+# ============================================================
+
+from openpyxl import load_workbook
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment,
+)
+from openpyxl.worksheet.datavalidation import (
+    DataValidation,
+)
+from openpyxl.utils import get_column_letter
+
+
+VALID_DECISIONS = [
+    "Accept",
+    "Reject",
+    "Correct",
+    "Insufficient_Evidence",
+    "Not_Applicable",
+]
+
+
+auto_review = phase5f_auto.copy()
+
+auto_review[
+    "_Internal_Stratum"
+] = "Auto_Retained_Primary"
+
+
+manual_review = phase5f_manual.copy()
+
+manual_review[
+    "_Internal_Stratum"
+] = "Manual_Abstention_Audit"
+
+
+phase5f = pd.concat(
+    [
+        auto_review,
+        manual_review,
+    ],
+    ignore_index=True,
+)
+
+
+phase5f[
+    "Validation_Record_ID"
+] = [
+    f"P5F_{i:06d}"
+    for i in range(
+        1,
+        len(
+            phase5f
+        ) + 1,
+    )
+]
+
+
+for column, default in {
+
+    "Reviewer_Decision":
+        pd.NA,
+
+    "Reviewer_Corrected_Value":
+        pd.NA,
+
+    "Reviewer_Name":
+        pd.NA,
+
+    "Reviewer_Date":
+        pd.NA,
+
+    "Reviewer_Confidence":
+        pd.NA,
+
+    "Reviewer_Notes":
+        pd.NA,
+
+}.items():
+
+    phase5f[column] = default
+
+
+# ------------------------------------------------------------
+# Reviewer sees only scientific evidence
+# ------------------------------------------------------------
+
+review_columns = [
+
+    "Validation_Record_ID",
+
+    "Phase4_v3_Evidence_ID",
+
+    "PMID",
+    "PMCID",
+
+    "Source_Type",
+    "Section",
+
+    "Evidence_Category",
+
+    "Candidate_Value",
+
+    "Sentence_Text",
+    "Context_Text",
+
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+
+for column in review_columns:
+
+    if column not in phase5f.columns:
+
+        phase5f[column] = pd.NA
+
+
+review_sheet = phase5f[
+    review_columns
+].copy()
+
+
+# ------------------------------------------------------------
+# Internal sheet preserves model information
+# ------------------------------------------------------------
+
+internal_columns = [
+
+    "Validation_Record_ID",
+
+    "Phase4_v3_Evidence_ID",
+
+    "_Internal_Stratum",
+
+    "Evidence_Category",
+
+    "NLP_v32_Probability",
+
+    "NLP_v32_Category_Threshold",
+
+    "NLP_v32_Decision",
+]
+
+
+internal_sheet = phase5f[
+    internal_columns
+].copy()
+
+
+WORKBOOK = (
+    PHASE5F_DIR
+    / "Phase5F_v32_Fresh_Heldout_Validation_Workbook.xlsx"
+)
+
+
+instructions = pd.DataFrame({
+    "Instruction": [
+
+        "This is a new independent Phase 5F held-out validation set.",
+
+        "Evaluate Candidate_Value using Sentence_Text and Context_Text.",
+
+        "Do not infer the model decision or attempt to estimate model confidence.",
+
+        "Accept only when the evidence category and extracted value are scientifically supported.",
+
+        "Correct when the evidence is valid but the extracted value requires correction.",
+
+        "Reject unsupported, generic, negated, wrong-organism, wrong-category, method-only or background-only extraction.",
+
+        "Use Insufficient_Evidence only when the supplied evidence cannot support a defensible decision.",
+
+        "Reviewer_Confidence refers to confidence in the human judgment.",
+    ]
+})
+
+
+with pd.ExcelWriter(
+    WORKBOOK,
+    engine="openpyxl",
+) as writer:
+
+    review_sheet.to_excel(
+        writer,
+        sheet_name="Review_Queue",
+        index=False,
+    )
+
+    instructions.to_excel(
+        writer,
+        sheet_name="Instructions",
+        index=False,
+    )
+
+    pd.DataFrame({
+        "Allowed_Decisions":
+            VALID_DECISIONS
+    }).to_excel(
+        writer,
+        sheet_name="Allowed_Values",
+        index=False,
+    )
+
+    internal_sheet.to_excel(
+        writer,
+        sheet_name="_Internal_Model_Data",
+        index=False,
+    )
+
+
+wb = load_workbook(
+    WORKBOOK
+)
+
+
+# Hide model-information sheet
+wb[
+    "_Internal_Model_Data"
+].sheet_state = "hidden"
+
+
+ws = wb[
+    "Review_Queue"
+]
+
+ws.freeze_panes = "A2"
+ws.auto_filter.ref = ws.dimensions
+ws.sheet_view.showGridLines = False
+
+
+header_fill = PatternFill(
+    "solid",
+    fgColor="1F4E78",
+)
+
+header_font = Font(
+    color="FFFFFF",
+    bold=True,
+)
+
+review_fill = PatternFill(
+    "solid",
+    fgColor="D9EAF7",
+)
+
+
+for cell in ws[1]:
+
+    cell.fill = header_fill
+
+    cell.font = header_font
+
+    cell.alignment = Alignment(
+        horizontal="center",
+        vertical="center",
+        wrap_text=True,
+    )
+
+
+headers = {
+    cell.value:
+        cell.column
+    for cell in ws[1]
+}
+
+
+decision_letter = get_column_letter(
+    headers[
+        "Reviewer_Decision"
+    ]
+)
+
+
+dv = DataValidation(
+    type="list",
+    formula1='"'
+    + ",".join(
+        VALID_DECISIONS
+    )
+    + '"',
+    allow_blank=True,
+)
+
+
+ws.add_data_validation(
+    dv
+)
+
+
+dv.add(
+    f"{decision_letter}2:"
+    f"{decision_letter}{ws.max_row}"
+)
+
+
+confidence_letter = get_column_letter(
+    headers[
+        "Reviewer_Confidence"
+    ]
+)
+
+
+dv_conf = DataValidation(
+    type="list",
+    formula1='"1,2,3"',
+    allow_blank=True,
+)
+
+
+ws.add_data_validation(
+    dv_conf
+)
+
+
+dv_conf.add(
+    f"{confidence_letter}2:"
+    f"{confidence_letter}{ws.max_row}"
+)
+
+
+for name in [
+
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]:
+
+    column = headers[
+        name
+    ]
+
+    for row_number in range(
+        2,
+        ws.max_row + 1,
+    ):
+
+        ws.cell(
+            row=row_number,
+            column=column,
+        ).fill = review_fill
+
+
+for column_cells in ws.columns:
+
+    letter = get_column_letter(
+        column_cells[0].column
+    )
+
+    lengths = [
+        len(
+            str(
+                cell.value
+            )
+        )
+        if cell.value is not None
+        else 0
+        for cell in list(
+            column_cells
+        )[:250]
+    ]
+
+    ws.column_dimensions[
+        letter
+    ].width = min(
+        max(
+            lengths + [10]
+        ) + 2,
+        65,
+    )
+
+
+for row in ws.iter_rows():
+
+    for cell in row:
+
+        cell.alignment = Alignment(
+            vertical="top",
+            wrap_text=True,
+        )
+
+
+wb.save(
+    WORKBOOK
+)
+
+
+print(
+    "PASS: Phase 5F fresh held-out workbook created."
+)
+
+print(
+    "\nWorkbook:"
+)
+
+print(
+    WORKBOOK
+)
+
+print(
+    "\nPrimary auto sample:",
+    len(
+        phase5f_auto
+    )
+)
+
+print(
+    "Abstention audit:",
+    len(
+        phase5f_manual
+    )
+)
+
+print(
+    "Total reviewer rows:",
+    len(
+        review_sheet
+    )
+)
+
+=== CELL 26 (code) ===
+# ============================================================
+# PHASE 5E DEVELOPMENT FREEZE
+# ============================================================
+
+def sha256_file(path):
+
+    hasher = hashlib.sha256()
+
+    with open(
+        path,
+        "rb",
+    ) as handle:
+
+        while True:
+
+            block = handle.read(
+                1024 * 1024
+            )
+
+            if not block:
+                break
+
+            hasher.update(
+                block
+            )
+
+    return hasher.hexdigest()
+
+
+freeze_summary = {
+
+    "Phase":
+        "Phase5E_NLP_v32_Development",
+
+    "Timestamp_UTC":
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Development_Source":
+        str(
+            GOLD_STANDARD
+        ),
+
+    "Development_Evaluable_N":
+        int(
+            len(dev32)
+        ),
+
+    "Previous_v31d_Heldout_PPV":
+        0.865979,
+
+    "Previous_v31d_Freeze_Status":
+        "FAIL",
+
+    "Nested_CV_ROC_AUC":
+        float(
+            roc_auc_score(
+                y_dev,
+                oof_probability,
+            )
+        ),
+
+    "Nested_CV_Brier":
+        float(
+            brier_score_loss(
+                y_dev,
+                oof_probability,
+            )
+        ),
+
+    "Frozen_Thresholds":
+        {
+            str(k):
+                float(v)
+            for k, v
+            in threshold_map_v32.items()
+        },
+
+    "Development_Auto_PPV":
+        (
+            float(
+                AUTO_PPV
+            )
+            if pd.notna(
+                AUTO_PPV
+            )
+            else None
+        ),
+
+    "Development_Auto_Valid_Capture":
+        float(
+            AUTO_VALID_CAPTURE
+        ),
+
+    "Full_Corpus_N":
+        int(
+            len(full32)
+        ),
+
+    "Full_Corpus_Auto_N":
+        int(
+            full32[
+                "NLP_v32_Decision"
+            ].eq(
+                "Auto_Retain"
+            ).sum()
+        ),
+
+    "Full_Corpus_Manual_N":
+        int(
+            full32[
+                "NLP_v32_Decision"
+            ].eq(
+                "Manual_Review"
+            ).sum()
+        ),
+
+    "Phase5F_Workbook":
+        str(
+            WORKBOOK
+        ),
+}
+
+
+with open(
+    MODEL_DIR
+    / "NLP_v32_Freeze_Config.json",
+    "w",
+    encoding="utf-8",
+) as handle:
+
+    json.dump(
+        freeze_summary,
+        handle,
+        indent=2,
+    )
+
+
+manifest_paths = [
+
+    TABLE_DIR
+    / "01_Phase5D_Failure_By_Category.csv",
+
+    TABLE_DIR
+    / "02_v32_Nested_CV_Folds.csv",
+
+    TABLE_DIR
+    / "03_v32_Ablation_Analysis.csv",
+
+    TABLE_DIR
+    / "04_v32_Category_Discrimination.csv",
+
+    TABLE_DIR
+    / "05_v32_Threshold_Search.csv",
+
+    TABLE_DIR
+    / "06_v32_Frozen_Category_Policy.csv",
+
+    TABLE_DIR
+    / "07_v32_Bootstrap_Stability.csv",
+
+    PHASE5E_DIR
+    / "01_Phase4_NLP_v32_All_Evidence.csv",
+
+    PHASE5E_DIR
+    / "02_Phase4_NLP_v32_Auto_Retained.csv",
+
+    PHASE5E_DIR
+    / "03_Phase4_NLP_v32_Manual_Review.csv",
+
+    WORKBOOK,
+]
+
+
+manifest_rows = []
+
+
+for path in manifest_paths:
+
+    if path.exists():
+
+        manifest_rows.append({
+
+            "File":
+                str(path),
+
+            "Size_Bytes":
+                path.stat().st_size,
+
+            "SHA256":
+                sha256_file(
+                    path
+                ),
+        })
+
+
+manifest = pd.DataFrame(
+    manifest_rows
+)
+
+
+manifest.to_csv(
+    MODEL_DIR
+    / "NLP_v32_Freeze_Manifest_SHA256.csv",
+    index=False,
+)
+
+
+display(
+    manifest
+)
+
+
+print(
+    "\n"
+    + "=" * 80
+)
+
+print(
+    "PASS: PHASE 5E NLP v3.2 DEVELOPMENT COMPLETED"
+)
+
+print(
+    "=" * 80
+)
+
+print(
+    "IMPORTANT:"
+)
+
+print(
+    "Do not modify v3.2 thresholds or model after this point."
+)
+
+print(
+    "Phase 5F must remain a fresh independent validation."
+)
+
+print(
+    "=" * 80
+)

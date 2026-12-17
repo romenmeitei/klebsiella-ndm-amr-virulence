@@ -1,3 +1,30 @@
+# NLP v1.1.0 publication approval
+
+On 2026-12-17 the lead author approved:
+
+1. Six NLP tables, four figures and their interpretations.
+2. Eleven historical NLP notebook references and four
+   metadata correction source implementations.
+3. Redistribution of minimized validation inputs, including
+   exact prediction scores, outcomes and group counts.
+4. MIT for eligible original NLP code and CC BY 4.0 for
+   eligible original NLP research data and figures.
+5. Public release v1.1.0 and Zenodo archival deposit.
+
+These author-reported approvals supersede the private-review
+status recorded in the frozen NLP packages. Original reviewer
+workbooks, literature text and linking identifiers remain private.
+
+The NLP03 workstation test passed all 12 metric comparisons,
+nine table comparisons and 16 graphic format checks.
+Historical source references passed integrity verification
+and limited pattern screening, but were not reexecuted.
+
+No new model training, independent human validation or
+complete historical pipeline replay is claimed.
+
+---
+
 # Current release approval record
 
 On 2026-12-16 the lead author supplied the following approvals for the reviewed 83-file snapshot: scientific content approved; coauthor approval confirmed; redistribution rights approved; MIT for eligible original code and CC BY 4.0 for eligible original data and figures approved; public release and archival deposit authorized. These are author-reported approvals, not independent legal verification. License scope is in LICENSE_STATUS.md. The scientific inputs and executable workflows remain unchanged. Historical review language below is retained for provenance and superseded as to authorization. Versioned release and archive DOI remain to be created.

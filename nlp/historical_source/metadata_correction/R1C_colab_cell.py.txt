@@ -1,0 +1,713 @@
+# ============================================================
+# GLOBAL AMR
+# PHASE 5G-R1C — ANALYTICAL COHORT INTEGRATION
+# VERSION: 1.0
+# Provisional metadata release
+# ============================================================
+
+from pathlib import Path
+from datetime import datetime, timezone
+from google.colab import files
+import pandas as pd
+import hashlib
+import json
+import io
+import sys
+
+ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology/"
+    "Phase5G_R1_Corrected_Metadata"
+)
+
+SOURCE = ROOT / "R1B"
+OUT = ROOT / "R1C"
+
+EXPECTED_INPUT = 124081
+EXPECTED_COHORT = 124063
+
+assert SOURCE.is_dir()
+assert not OUT.exists(), f"Already exists: {OUT}"
+
+print("=== PHASE 5G-R1C START ===")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ============================================================
+# 1. VERIFY R1B ARCHIVED OUTPUTS
+# ============================================================
+
+manifest_path = SOURCE / "09_R1B_SHA256_Manifest.csv"
+
+manifest = pd.read_csv(
+    manifest_path, dtype=str
+)
+
+for row in manifest.itertuples(index=False):
+
+    path = SOURCE / row.File
+
+    assert path.is_file(), path
+
+    assert path.stat().st_size == int(
+        row.Size_Bytes
+    )
+
+    assert sha256(path) == row.SHA256, path
+
+print("R1B checksums:", len(manifest), "PASS")
+
+candidate = pd.read_parquet(
+    SOURCE / "01_R1B_Metadata_Candidate.parquet"
+)
+
+assert len(candidate) == EXPECTED_INPUT
+
+assert candidate["Assembly_Accession"].notna().all()
+assert candidate["Assembly_Accession"].is_unique
+
+assert candidate["Genome_ID"].notna().all()
+assert candidate["Genome_ID"].is_unique
+
+
+# ============================================================
+# 2. UPLOAD FROZEN PHASE 9D COHORT
+# ============================================================
+
+print("\nUpload BOTH Phase9D transfer files.")
+
+uploaded = files.upload()
+
+DATA_NAME = "Phase9D_Frozen_Cohort_Metadata.tsv.gz"
+
+PROV_NAME = "Phase9D_Transfer_Provenance.json"
+
+assert DATA_NAME in uploaded
+assert PROV_NAME in uploaded
+
+provenance = json.loads(
+    uploaded[PROV_NAME].decode("utf-8")
+)
+
+observed_hash = hashlib.sha256(
+    uploaded[DATA_NAME]
+).hexdigest()
+
+assert observed_hash == provenance["export_sha256"]
+
+assert len(uploaded[DATA_NAME]) == (
+    provenance["export_size_bytes"]
+)
+
+assert provenance["records"] == EXPECTED_COHORT
+
+print("Phase9D transfer checksum: PASS")
+
+historical = pd.read_csv(
+    io.BytesIO(uploaded[DATA_NAME]),
+    sep="\t",
+    compression="gzip",
+    dtype=str,
+    keep_default_na=False
+)
+
+assert len(historical) == EXPECTED_COHORT
+
+assert historical["Assembly_Accession"].ne("").all()
+assert historical["Assembly_Accession"].is_unique
+
+assert historical["Genome_ID"].ne("").all()
+assert historical["Genome_ID"].is_unique
+
+assert historical["strain"].eq(
+    historical["Assembly_Accession"]
+).all()
+
+
+# ============================================================
+# 3. EXACT ANALYTICAL COHORT RECONCILIATION
+# ============================================================
+
+candidate_ids = set(
+    candidate["Assembly_Accession"]
+)
+
+historical_ids = set(
+    historical["Assembly_Accession"]
+)
+
+missing = historical_ids - candidate_ids
+excluded = candidate_ids - historical_ids
+
+print("\n=== COHORT RECONCILIATION ===")
+
+print("Acquisition cohort:", len(candidate_ids))
+print("Analytical cohort:", len(historical_ids))
+print("Missing analytical accessions:", len(missing))
+print("Acquisition-only accessions:", len(excluded))
+
+assert len(missing) == 0
+assert len(excluded) == 18
+
+historical = historical.rename(columns={
+    c: "Phase9D_" + c
+    for c in historical.columns
+    if c != "Assembly_Accession"
+})
+
+merged = historical.merge(
+    candidate,
+    on="Assembly_Accession",
+    how="left",
+    validate="one_to_one",
+    indicator=True
+)
+
+assert len(merged) == EXPECTED_COHORT
+
+assert merged["_merge"].eq("both").all()
+
+merged = merged.drop(columns="_merge")
+
+assert merged["Assembly_Accession"].is_unique
+
+for field in [
+    "Genome_ID",
+    "BioSample_Accession",
+    "BioProject_Accession"
+]:
+
+    a = merged[field].astype("string").str.strip()
+
+    b = merged[
+        "Phase9D_" + field
+    ].astype("string").str.strip()
+
+    equal = a.eq(b).fillna(False)
+
+    assert equal.all(), f"Mismatch: {field}"
+
+    print(field, "exact correspondence: PASS")
+
+old_year = pd.to_numeric(
+    merged["Phase9D_Collection_Year"],
+    errors="coerce"
+).astype("Int64")
+
+original_year = merged[
+    "Collection_Year_Original"
+].astype("Int64")
+
+year_match = (
+    old_year.eq(original_year).fillna(False)
+    | (old_year.isna() & original_year.isna())
+)
+
+assert year_match.all()
+
+print("Historical year correspondence: PASS")
+
+
+# ============================================================
+# 4. CREATE REVISED CANDIDATE ANALYTICAL FIELDS
+# ============================================================
+
+# Original historical and R1B fields are retained.
+
+merged["Country_R1C"] = merged["Country_R1B"]
+
+merged["Country_ISO3_R1C"] = (
+    merged["Country_ISO3_R1B"]
+)
+
+merged["Collection_Year_R1C"] = (
+    merged["Collection_Year_R1B"]
+    .astype("Int64")
+)
+
+merged["Host_Category_R1C"] = (
+    merged["Host_Category_Existing_R1B"]
+    .where(
+        merged["Host_Classified_Existing_R1B"]
+        & ~merged["Host_Identifier_Like"]
+    )
+)
+
+merged["Isolation_Source_R1C"] = (
+    merged["Isolation_Source_R1A"]
+    .mask(
+        merged["Source_Identifier_Like"]
+    )
+)
+
+# Preserve existing sector assignments separately.
+merged["One_Health_Sector_R1C"] = (
+    merged["One_Health_Sector_R1B"]
+)
+
+# Conservative sensitivity-analysis field.
+# Flagged assignments are excluded, not reclassified.
+
+merged["One_Health_Sector_Conservative_R1C"] = (
+    merged["One_Health_Sector_R1C"]
+    .mask(
+        merged["Sector_Host_Review_Flag"]
+    )
+)
+
+
+# ============================================================
+# 5. ANALYSIS-SPECIFIC CANDIDATE SUBSETS
+# ============================================================
+
+subsets = {
+
+    "Candidate_General_Genomics":
+        pd.Series(True, index=merged.index),
+
+    "Candidate_Geographic":
+        merged["Country_ISO3_R1C"].notna(),
+
+    "Candidate_Temporal":
+        merged["Collection_Year_R1C"].notna(),
+
+    "Candidate_Temporal_Without_Historical_Flags":
+        merged["Collection_Year_R1C"].notna()
+        & ~merged["Historical_Date_Review"],
+
+    "Candidate_Spatiotemporal":
+        merged["Country_ISO3_R1C"].notna()
+        & merged["Collection_Year_R1C"].notna(),
+
+    "Candidate_Host":
+        merged["Host_Category_R1C"].notna(),
+
+    "Candidate_Isolation_Source":
+        merged["Isolation_Source_R1C"].notna(),
+
+    "Candidate_OneHealth":
+        merged["One_Health_Sector_R1C"].notna(),
+
+    "Candidate_OneHealth_Conservative":
+        merged["One_Health_Sector_Conservative_R1C"]
+        .notna(),
+
+    "Candidate_Country_Year_OneHealth":
+        merged["Country_ISO3_R1C"].notna()
+        & merged["Collection_Year_R1C"].notna()
+        & merged["One_Health_Sector_Conservative_R1C"]
+        .notna()
+
+}
+
+for name, mask in subsets.items():
+    merged[name] = mask
+
+summary = pd.DataFrame([
+    {
+        "Analysis": name,
+        "Genome_N": int(mask.sum()),
+        "Percent": round(
+            100 * mask.mean(), 4
+        )
+    }
+    for name, mask in subsets.items()
+])
+
+print("\n=== REVISED ANALYTICAL COVERAGE ===")
+
+print(summary.to_string(index=False))
+
+
+# ============================================================
+# 6. HISTORICAL VS REVISED METADATA COMPLETENESS
+# ============================================================
+
+MISSING_TOKENS = {
+    "", "-", "--", "nan", "none", "null",
+    "na", "n/a", "unknown", "missing",
+    "unresolved", "unspecified", "uncertain",
+    "not available", "not applicable",
+    "not collected", "not provided",
+    "not reported", "not determined",
+    "restricted access"
+}
+
+
+def informative(series):
+
+    s = (
+        series.astype("string")
+        .str.strip()
+        .str.casefold()
+    )
+
+    return (
+        s.notna()
+        & ~s.isin(MISSING_TOKENS)
+    )
+
+
+comparisons = [
+    ("Country",
+     "Phase9D_Country",
+     "Country_R1C"),
+
+    ("Collection_Year",
+     "Phase9D_Collection_Year",
+     "Collection_Year_R1C"),
+
+    ("Recorded_Host",
+     "Phase9D_Host",
+     "Host_R1A"),
+
+    ("Isolation_Source",
+     "Phase9D_Isolation_Source",
+     "Isolation_Source_R1C"),
+
+    ("One_Health_Sector",
+     "Phase9D_One_Health_Sector",
+     "One_Health_Sector_R1C")
+]
+
+comparison_rows = []
+
+for name, before, after in comparisons:
+
+    a = informative(merged[before])
+    b = informative(merged[after])
+
+    comparison_rows.append({
+
+        "Field": name,
+
+        "Original_N": int(a.sum()),
+
+        "Revised_N": int(b.sum()),
+
+        "Newly_Available": int(
+            (~a & b).sum()
+        ),
+
+        "Newly_Unavailable": int(
+            (a & ~b).sum()
+        ),
+
+        "Net_Change": int(
+            b.sum() - a.sum()
+        )
+
+    })
+
+comparison = pd.DataFrame(comparison_rows)
+
+print("\n=== ORIGINAL VS REVISED COVERAGE ===")
+
+print(comparison.to_string(index=False))
+
+
+# ============================================================
+# 7. TEMPORAL IMPACT ON FINAL COHORT
+# ============================================================
+
+new_year = merged[
+    "Collection_Year_R1C"
+].astype("Int64")
+
+epochs = []
+
+for start, end in [
+    (2010, 2014),
+    (2015, 2019),
+    (2020, 2024),
+    (2025, 2025),
+    (2026, 2026)
+]:
+
+    a = old_year.between(
+        start, end
+    ).fillna(False)
+
+    b = new_year.between(
+        start, end
+    ).fillna(False)
+
+    epochs.append({
+
+        "Epoch": f"{start}-{end}",
+
+        "Original_N": int(a.sum()),
+
+        "Revised_N": int(b.sum()),
+
+        "Removed": int((a & ~b).sum()),
+
+        "Added": int((~a & b).sum())
+
+    })
+
+epochs = pd.DataFrame(epochs)
+
+print("\n=== FINAL COHORT TEMPORAL IMPACT ===")
+
+print(epochs.to_string(index=False))
+
+affected = (
+
+    old_year.notna()
+    & new_year.isna()
+
+) | (
+
+    old_year.isna()
+    & new_year.notna()
+
+) | (
+
+    old_year.notna()
+    & new_year.notna()
+    & old_year.ne(new_year).fillna(False)
+
+)
+
+year_changes = merged.loc[
+    affected,
+    [
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+        "Phase9D_species",
+        "Phase9D_ST",
+        "Collection_Date_Raw",
+        "Phase9D_Collection_Year",
+        "Collection_Year_R1C",
+        "Collection_Date_Status"
+    ]
+].copy()
+
+print("\nAssemblies with altered year availability:",
+      len(year_changes))
+
+print("\nTop affected BioProjects:")
+
+print(
+    year_changes["BioProject_Accession"]
+    .value_counts()
+    .head(15)
+    .to_string()
+)
+
+
+# ============================================================
+# 8. REMAINING SEMANTIC REVIEW
+# ============================================================
+
+print("\n=== UNMAPPED GEOGRAPHICAL LABELS ===")
+
+print(
+    merged.loc[
+        merged["Country_Mapping_Status"]
+        .eq("Unmapped_requires_review"),
+        ["Country_R1A", "Geographic_Location_Raw"]
+    ]
+    .value_counts()
+    .to_string()
+)
+
+print("\n=== SECTOR-HOST REVIEW PROFILE ===")
+
+print(
+    merged.loc[
+        merged["Sector_Host_Review_Flag"],
+        [
+            "Host_R1A",
+            "Isolation_Source_R1A",
+            "One_Health_Sector_R1C"
+        ]
+    ]
+    .value_counts(dropna=False)
+    .head(30)
+    .to_string()
+)
+
+print("\n=== HISTORICAL SINGLE-YEAR RECORDS ===")
+
+print(
+    merged.loc[
+        merged["Historical_Date_Review"],
+        [
+            "Assembly_Accession",
+            "Collection_Date_Raw",
+            "Collection_Year_R1C"
+        ]
+    ].to_string(index=False)
+)
+
+
+# ============================================================
+# 9. STRUCTURAL QC AND VERSIONED EXPORT
+# ============================================================
+
+assert len(merged) == EXPECTED_COHORT
+
+assert set(
+    merged["Assembly_Accession"]
+) == historical_ids
+
+assert merged["Genome_ID"].is_unique
+
+assert not (
+
+    merged["Sector_Host_Review_Flag"]
+
+    & merged[
+        "One_Health_Sector_Conservative_R1C"
+    ].notna()
+
+).any()
+
+merged["Metadata_Revision_Status"] = (
+    "PROVISIONAL_ANALYTICAL_COHORT"
+)
+
+OUT.mkdir(parents=True, exist_ok=False)
+
+merged.to_parquet(
+    OUT / "01_R1C_Analytical_Metadata_Candidate.parquet",
+    index=False
+)
+
+summary.to_csv(
+    OUT / "02_R1C_Analysis_Specific_Coverage.csv",
+    index=False
+)
+
+comparison.to_csv(
+    OUT / "03_R1C_Metadata_Recovery.csv",
+    index=False
+)
+
+epochs.to_csv(
+    OUT / "04_R1C_Temporal_Epoch_Impact.csv",
+    index=False
+)
+
+year_changes.to_csv(
+    OUT / "05_R1C_Collection_Year_Changes.csv",
+    index=False
+)
+
+candidate.loc[
+    candidate["Assembly_Accession"].isin(excluded),
+    ["Genome_ID", "Assembly_Accession"]
+].to_csv(
+    OUT / "06_R1C_Acquisition_Only_Assemblies.csv",
+    index=False
+)
+
+# Preserve exact transferred evidence.
+
+(OUT / DATA_NAME).write_bytes(uploaded[DATA_NAME])
+
+(OUT / PROV_NAME).write_bytes(uploaded[PROV_NAME])
+
+log = {
+
+    "phase": "Phase5G_R1C",
+
+    "version": "1.0",
+
+    "timestamp_utc":
+        datetime.now(timezone.utc).isoformat(),
+
+    "python": sys.version.split()[0],
+
+    "pandas": pd.__version__,
+
+    "R1B_manifest_sha256": sha256(manifest_path),
+
+    "Phase9D_transfer_sha256": observed_hash,
+
+    "Phase9D_original_source_sha256":
+        provenance["source_sha256"],
+
+    "acquisition_records": EXPECTED_INPUT,
+
+    "analytical_records": len(merged),
+
+    "acquisition_only_records": len(excluded),
+
+    "unmatched_analytical_records": len(missing),
+
+    "identifier_correspondence": True,
+
+    "supplementary_auto_integration": False,
+
+    "sector_host_conflicts_reclassified": False,
+
+    "structural_qc_pass": True,
+
+    "semantic_validation_complete": False,
+
+    "release_status": "PROVISIONAL"
+
+}
+
+(OUT / "07_R1C_Run_Log.json").write_text(
+
+    json.dumps(log, indent=2),
+
+    encoding="utf-8"
+
+)
+
+output_manifest = pd.DataFrame([
+
+    {
+
+        "File": path.name,
+
+        "Size_Bytes": path.stat().st_size,
+
+        "SHA256": sha256(path)
+
+    }
+
+    for path in sorted(OUT.iterdir())
+
+    if path.is_file()
+
+])
+
+output_manifest.to_csv(
+    OUT / "08_R1C_SHA256_Manifest.csv",
+    index=False
+)
+
+for row in manifest.itertuples(index=False):
+
+    assert sha256(
+        SOURCE / row.File
+    ) == row.SHA256
+
+print("\n=== OUTPUT FILES ===")
+
+print(output_manifest.to_string(index=False))
+
+print("\n=== PHASE 5G-R1C COMPLETE ===")
+
+print("Analytical cohort:", len(merged))
+print("Structural QC: PASS")
+print("Original R1B files modified: 0")
+print("Original genomic analyses rerun: 0")
+print("Release status: PROVISIONAL")
+print("Output directory:", OUT)

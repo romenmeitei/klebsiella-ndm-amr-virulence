@@ -1,0 +1,13 @@
+Stage,Metric,Value,Source
+Phase4,Unique BioProjects,4286.0,Phase 4 notebook cell 26
+Phase4,BioProjects linked to publications,641.0,Phase 4 notebook cell 26
+Phase4,Unique PMIDs,556.0,Phase 4 notebook cell 26
+Phase4,PubMed records,556.0,Phase 4 notebook cell 26
+Phase4,Records with abstracts,534.0,Phase 4 notebook cells 18 and 26
+Phase4,Unique PMCIDs,406.0,Phase 4 notebook cell 26
+Phase4,PMC full-text available (retrieval indicator),368.0,Phase 4 notebook cell 26
+Phase4,Publication sentences,5484.0,Phase 4 notebook cells 18 and 26
+Phase4,NLP evidence rows,6569.0,Phase 4 notebook cell 26
+Phase4,High-confidence NLP rows,17.0,Phase 4 notebook cell 26
+Phase4,Manual-review rows,6552.0,Phase 4 notebook cell 26
+Phase4,Genomes linked to publications,71045.0,Phase 4 notebook cell 26

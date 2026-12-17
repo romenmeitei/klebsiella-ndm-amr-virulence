@@ -1,0 +1,2644 @@
+HISTORICAL SOURCE REFERENCE — Phase 05B
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/05B_Statistical_Validation_Ablation_and_Freeze.ipynb
+Original staged SHA-256: edbd944af977cb6de8c78e336fdcbf31cf276bad9cf0d755424b59813ac2f247
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 5B — Statistical Validation, Sensitivity/Ablation Analysis, Adjudication and Dataset Freeze
+
+**Project:** Global Genomic Epidemiology of *Klebsiella pneumoniae*  
+**Input:** Completed Phase 5 v4 reviewer workbooks + Phase 3C/Phase 4 outputs  
+**Purpose:** Convert the completed expert-review stage into a statistically evaluated, auditable ground-truth dataset and prepare candidate cohorts for downstream genomic AMR analyses.
+
+## Important design point
+
+The current Phase 4 validation sample contains **positive NLP extractions**. Therefore it directly supports estimation of:
+
+- extraction precision / positive predictive value;
+- exact-match rate;
+- correction rate;
+- false-positive/rejection rate;
+- reviewer agreement;
+- per-category performance;
+- confidence calibration;
+- threshold sensitivity;
+- error patterns.
+
+It **does not by itself identify NLP false negatives**, so recall, specificity, conventional accuracy, and F1 cannot be estimated honestly without an independently annotated sample of sentences/records containing both extracted and missed entities. This notebook therefore:
+
+1. computes all metrics supported by the current validation design;
+2. reports recall/F1 as `NOT_ESTIMABLE_FROM_POSITIVE_ONLY_SAMPLE`;
+3. provides an optional section for a future negative/missed-evidence audit;
+4. performs a **validation-layer ablation/sensitivity analysis** without misrepresenting it as a full re-run of the Phase 4 extraction engine;
+5. exports a true-ablation manifest describing what must be re-run if a full extraction-engine ablation is required.
+
+The notebook never automatically chooses a winner when independent reviewers disagree.
+
+=== CELL 1 (markdown) ===
+## 1. Install dependencies
+
+=== CELL 2 (code) ===
+%pip install -q pandas numpy scipy scikit-learn statsmodels openpyxl pyarrow matplotlib
+
+print("Dependencies installed.")
+
+=== CELL 3 (markdown) ===
+## 2. Mount Google Drive and configure paths
+
+=== CELL 4 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+import json
+import hashlib
+import warnings
+import re
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE3_DIR = PROJECT_ROOT / "Phase3C_Final_Corrected"
+PHASE4_DIR = PROJECT_ROOT / "Phase4_Publication_NLP_Robust_Final"
+PHASE5_DIR = PROJECT_ROOT / "Phase5_Metadata_Validation_Redesigned_v4"
+REVIEWER_DIR = PHASE5_DIR / "reviewer_workbooks"
+
+PHASE5B_DIR = PROJECT_ROOT / "Phase5B_Statistical_Validation"
+TABLE_DIR = PHASE5B_DIR / "tables"
+FIGURE_DIR = PHASE5B_DIR / "figures"
+FINAL_DIR = PHASE5B_DIR / "final"
+AUDIT_DIR = PHASE5B_DIR / "audit"
+
+for d in [PHASE5B_DIR, TABLE_DIR, FIGURE_DIR, FINAL_DIR, AUDIT_DIR]:
+    d.mkdir(parents=True, exist_ok=True)
+
+CONFIG = {
+    "random_seed": 20260809,
+    "bootstrap_iterations": 2000,
+    "alpha": 0.05,
+
+    # Decision semantics
+    "positive_decisions": ["Accept", "Correct"],
+    "false_positive_decisions": ["Reject"],
+    "indeterminate_decisions": [
+        "Insufficient_Evidence",
+        "Not_Applicable",
+    ],
+
+    # Sensitivity thresholds to evaluate.
+    # Phase 4 scores observed previously were approximately 0.62–0.78.
+    "threshold_grid": [
+        0.60, 0.62, 0.64, 0.66, 0.68,
+        0.70, 0.72, 0.74, 0.76, 0.78, 0.80
+    ],
+
+    # Candidate downstream cohort requirements.
+    # These are PRE-GENOME-QC candidate cohorts; Phase 7 remains authoritative.
+    "global_trend_required_fields": [
+        "Country",
+        "Collection_Date",
+    ],
+    "one_health_required_fields": [
+        "Host",
+        "Isolation_Source",
+    ],
+}
+
+print("Phase 5B output:", PHASE5B_DIR)
+
+=== CELL 5 (markdown) ===
+## 3. Locate and load completed reviewer workbooks
+
+=== CELL 6 (code) ===
+WORKBOOKS = {
+    "Reviewer_1": (
+        REVIEWER_DIR
+        / "Reviewer_1_Validation_Workbook_COMPLETED.xlsx"
+    ),
+    "Reviewer_2": (
+        REVIEWER_DIR
+        / "Reviewer_2_Validation_Workbook_COMPLETED.xlsx"
+    ),
+}
+
+missing = [
+    str(path)
+    for path in WORKBOOKS.values()
+    if not path.exists()
+]
+
+if missing:
+    print("Completed workbooks were not found in Google Drive.")
+    print("Expected:")
+    for path in missing:
+        print(" -", path)
+
+    print(
+        "\nUpload them to the reviewer_workbooks folder "
+        "or use the optional upload cell below."
+    )
+
+    raise FileNotFoundError(
+        "Missing completed reviewer workbook(s)."
+    )
+
+review_parts = []
+
+for reviewer_file, path in WORKBOOKS.items():
+    df = pd.read_excel(
+        path,
+        sheet_name="Review_Queue",
+        dtype="string",
+    )
+
+    df["Reviewer_File"] = reviewer_file
+    df["Reviewer_Workbook_Path"] = str(path)
+
+    review_parts.append(df)
+
+reviews = pd.concat(
+    review_parts,
+    ignore_index=True,
+    sort=False,
+)
+
+print("Imported reviewer rows:", f"{len(reviews):,}")
+print("Unique validation IDs:", f"{reviews['Validation_Record_ID'].nunique():,}")
+
+display(
+    reviews["Reviewer_File"]
+    .value_counts()
+    .rename_axis("Reviewer_File")
+    .reset_index(name="Rows")
+)
+
+=== CELL 7 (markdown) ===
+### Optional upload cell
+
+Run this cell **only if** the completed files are not already in Google Drive.
+
+=== CELL 8 (code) ===
+# OPTIONAL — uncomment only when needed.
+#
+# from google.colab import files
+# import shutil
+#
+# uploaded = files.upload()
+#
+# for filename in uploaded:
+#     src = Path("/content") / filename
+#     dst = REVIEWER_DIR / filename
+#     shutil.copy2(src, dst)
+#     print("Copied:", dst)
+
+=== CELL 9 (markdown) ===
+## 4. Validate workbook completeness and schema
+
+=== CELL 10 (code) ===
+REQUIRED_COLUMNS = [
+    "Validation_Record_ID",
+    "Validation_Domain",
+    "Review_Type",
+    "Review_Assignment_Type",
+    "Genome_ID",
+    "Field",
+    "Candidate_Value",
+    "Confidence_Score",
+    "Evidence_Text",
+    "Evidence_Category",
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+missing_columns = [
+    c for c in REQUIRED_COLUMNS
+    if c not in reviews.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        "Missing required columns: "
+        + ", ".join(missing_columns)
+    )
+
+VALID_DECISIONS = {
+    "Accept",
+    "Reject",
+    "Correct",
+    "Insufficient_Evidence",
+    "Not_Applicable",
+}
+
+reviews["Reviewer_Decision"] = (
+    reviews["Reviewer_Decision"]
+    .astype("string")
+    .str.strip()
+)
+
+reviews["Reviewer_Corrected_Value"] = (
+    reviews["Reviewer_Corrected_Value"]
+    .astype("string")
+    .str.strip()
+)
+
+reviews["Reviewer_Name"] = (
+    reviews["Reviewer_Name"]
+    .astype("string")
+    .str.strip()
+)
+
+reviews["Reviewer_Confidence"] = (
+    reviews["Reviewer_Confidence"]
+    .astype("string")
+    .str.strip()
+    .replace({
+        "Medium": "Moderate",
+        "medium": "Moderate",
+        "moderate": "Moderate",
+        "high": "High",
+        "low": "Low",
+    })
+)
+
+reviews["Confidence_Score"] = pd.to_numeric(
+    reviews["Confidence_Score"],
+    errors="coerce",
+)
+
+qc = []
+
+def add_qc(test, passed, observed):
+    qc.append({
+        "QC_Test": test,
+        "Status": "PASS" if passed else "FAIL",
+        "Observed": observed,
+    })
+
+add_qc(
+    "Validation_Record_ID complete",
+    reviews["Validation_Record_ID"].notna().all(),
+    int(reviews["Validation_Record_ID"].isna().sum()),
+)
+
+add_qc(
+    "Reviewer decisions complete",
+    reviews["Reviewer_Decision"].notna().all(),
+    int(reviews["Reviewer_Decision"].isna().sum()),
+)
+
+invalid_decisions = reviews.loc[
+    reviews["Reviewer_Decision"].notna()
+    & ~reviews["Reviewer_Decision"].isin(VALID_DECISIONS)
+]
+
+add_qc(
+    "Reviewer decisions valid",
+    invalid_decisions.empty,
+    len(invalid_decisions),
+)
+
+correct_without_value = reviews.loc[
+    reviews["Reviewer_Decision"].eq("Correct")
+    & (
+        reviews["Reviewer_Corrected_Value"].isna()
+        | reviews["Reviewer_Corrected_Value"].eq("")
+    )
+]
+
+add_qc(
+    "Correct decisions have corrected values",
+    correct_without_value.empty,
+    len(correct_without_value),
+)
+
+add_qc(
+    "Reviewer names complete",
+    reviews["Reviewer_Name"].notna().all(),
+    int(reviews["Reviewer_Name"].isna().sum()),
+)
+
+add_qc(
+    "Reviewer confidence complete",
+    reviews["Reviewer_Confidence"].notna().all(),
+    int(reviews["Reviewer_Confidence"].isna().sum()),
+)
+
+review_qc = pd.DataFrame(qc)
+display(review_qc)
+
+review_qc.to_csv(
+    AUDIT_DIR / "00_Reviewer_Data_Integrity.csv",
+    index=False,
+)
+
+failed = review_qc.loc[
+    review_qc["Status"].eq("FAIL")
+]
+
+if not failed.empty:
+    raise AssertionError(
+        "Reviewer-workbook QC failed:\n"
+        + failed.to_string(index=False)
+    )
+
+print("PASS: reviewer workbooks are structurally complete.")
+
+=== CELL 11 (markdown) ===
+## 5. Detect whether reviewers were AI-assisted
+
+This does not invalidate the calculations, but it changes how agreement can be described in a manuscript.  
+If both reviewer identities are AI-assisted, the output should **not** be described as "inter-human expert agreement" unless independent human reviewers subsequently verify the overlap set.
+
+=== CELL 12 (code) ===
+reviewer_names = sorted(
+    reviews["Reviewer_Name"]
+    .dropna()
+    .astype(str)
+    .unique()
+)
+
+ai_assisted_flag = any(
+    "ai" in name.casefold()
+    and "assist" in name.casefold()
+    for name in reviewer_names
+)
+
+print("Reviewer identities:")
+for name in reviewer_names:
+    print(" -", name)
+
+if ai_assisted_flag:
+    print(
+        "\nWARNING: AI-assisted reviewer identity detected. "
+        "Report agreement as reviewer-process agreement unless "
+        "independent human expert review is subsequently performed."
+    )
+else:
+    print(
+        "\nNo explicit AI-assisted reviewer label detected."
+    )
+
+=== CELL 13 (markdown) ===
+## 6. Identify primary-only and overlap records
+
+=== CELL 14 (code) ===
+review_count = (
+    reviews
+    .groupby("Validation_Record_ID")
+    .size()
+    .rename("Number_of_Reviews")
+)
+
+reviews = reviews.merge(
+    review_count,
+    on="Validation_Record_ID",
+    how="left",
+    validate="many_to_one",
+)
+
+overlap_ids = review_count.loc[
+    review_count >= 2
+].index
+
+primary_only_ids = review_count.loc[
+    review_count == 1
+].index
+
+print("Unique records:", f"{len(review_count):,}")
+print("Single-reviewed records:", f"{len(primary_only_ids):,}")
+print("Double-reviewed overlap records:", f"{len(overlap_ids):,}")
+
+display(
+    review_count
+    .value_counts()
+    .sort_index()
+    .rename_axis("Number_of_Reviews")
+    .reset_index(name="Validation_Records")
+)
+
+=== CELL 15 (markdown) ===
+## 7. Inter-reviewer agreement
+
+=== CELL 16 (code) ===
+from sklearn.metrics import cohen_kappa_score
+from statsmodels.stats.proportion import proportion_confint
+
+overlap = reviews.loc[
+    reviews["Validation_Record_ID"].isin(overlap_ids)
+].copy()
+
+reviewer_files = sorted(
+    overlap["Reviewer_File"].dropna().unique()
+)
+
+if len(reviewer_files) != 2:
+    raise ValueError(
+        "Exactly two reviewer files are required "
+        "for pairwise agreement analysis."
+    )
+
+r1, r2 = reviewer_files
+
+decision_wide = (
+    overlap
+    .pivot_table(
+        index="Validation_Record_ID",
+        columns="Reviewer_File",
+        values="Reviewer_Decision",
+        aggfunc="first",
+    )
+    .dropna(subset=[r1, r2])
+)
+
+n_overlap = len(decision_wide)
+decision_agreement_n = int(
+    decision_wide[r1].eq(
+        decision_wide[r2]
+    ).sum()
+)
+
+decision_agreement = (
+    decision_agreement_n / n_overlap
+    if n_overlap
+    else np.nan
+)
+
+agreement_ci = (
+    proportion_confint(
+        decision_agreement_n,
+        n_overlap,
+        alpha=CONFIG["alpha"],
+        method="wilson",
+    )
+    if n_overlap
+    else (np.nan, np.nan)
+)
+
+kappa = (
+    cohen_kappa_score(
+        decision_wide[r1],
+        decision_wide[r2],
+    )
+    if n_overlap
+    else np.nan
+)
+
+# Agreement on decision + corrected value.
+def normalized_decision_value(row):
+    decision = row["Reviewer_Decision"]
+
+    if decision == "Correct":
+        value = str(
+            row["Reviewer_Corrected_Value"]
+        ).strip().casefold()
+        return f"Correct::{value}"
+
+    return str(decision)
+
+overlap["Decision_Value_Key"] = overlap.apply(
+    normalized_decision_value,
+    axis=1,
+)
+
+value_wide = (
+    overlap
+    .pivot_table(
+        index="Validation_Record_ID",
+        columns="Reviewer_File",
+        values="Decision_Value_Key",
+        aggfunc="first",
+    )
+    .dropna(subset=[r1, r2])
+)
+
+value_agreement = (
+    value_wide[r1].eq(
+        value_wide[r2]
+    ).mean()
+    if len(value_wide)
+    else np.nan
+)
+
+agreement_summary = pd.DataFrame([
+    {
+        "Metric": "Decision agreement",
+        "Value": decision_agreement,
+        "CI_Low": agreement_ci[0],
+        "CI_High": agreement_ci[1],
+        "N": n_overlap,
+    },
+    {
+        "Metric": "Cohen_kappa_decision",
+        "Value": kappa,
+        "CI_Low": np.nan,
+        "CI_High": np.nan,
+        "N": n_overlap,
+    },
+    {
+        "Metric": "Decision_plus_corrected_value_agreement",
+        "Value": value_agreement,
+        "CI_Low": np.nan,
+        "CI_High": np.nan,
+        "N": len(value_wide),
+    },
+])
+
+display(agreement_summary)
+
+agreement_summary.to_csv(
+    TABLE_DIR / "02_Reviewer_Agreement_Summary.csv",
+    index=False,
+)
+
+confusion_reviewers = pd.crosstab(
+    decision_wide[r1],
+    decision_wide[r2],
+    dropna=False,
+)
+
+display(confusion_reviewers)
+
+confusion_reviewers.to_csv(
+    TABLE_DIR / "03_Reviewer_Decision_Crosstab.csv"
+)
+
+=== CELL 17 (markdown) ===
+## 8. Agreement by validation domain and NLP category
+
+=== CELL 18 (code) ===
+agreement_rows = []
+
+overlap_meta = (
+    overlap[
+        [
+            "Validation_Record_ID",
+            "Validation_Domain",
+            "Evidence_Category",
+            "Field",
+        ]
+    ]
+    .drop_duplicates("Validation_Record_ID")
+)
+
+for domain, ids in overlap_meta.groupby(
+    "Validation_Domain",
+    dropna=False,
+):
+    ids = ids["Validation_Record_ID"]
+
+    temp = decision_wide.loc[
+        decision_wide.index.intersection(ids)
+    ]
+
+    if len(temp) == 0:
+        continue
+
+    agreement = temp[r1].eq(temp[r2]).mean()
+
+    kap = (
+        cohen_kappa_score(
+            temp[r1],
+            temp[r2],
+        )
+        if len(temp) >= 2
+        else np.nan
+    )
+
+    agreement_rows.append({
+        "Stratum_Type": "Validation_Domain",
+        "Stratum": domain,
+        "N": len(temp),
+        "Observed_Agreement": agreement,
+        "Cohen_Kappa": kap,
+    })
+
+nlp_overlap_meta = overlap_meta.loc[
+    overlap_meta["Validation_Domain"]
+    .eq("Publication_NLP")
+]
+
+for category, ids in nlp_overlap_meta.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+    ids = ids["Validation_Record_ID"]
+
+    temp = decision_wide.loc[
+        decision_wide.index.intersection(ids)
+    ]
+
+    if len(temp) == 0:
+        continue
+
+    agreement = temp[r1].eq(temp[r2]).mean()
+
+    kap = (
+        cohen_kappa_score(
+            temp[r1],
+            temp[r2],
+        )
+        if len(temp) >= 2
+        and temp[r1].nunique() > 1
+        and temp[r2].nunique() > 1
+        else np.nan
+    )
+
+    agreement_rows.append({
+        "Stratum_Type": "Evidence_Category",
+        "Stratum": category,
+        "N": len(temp),
+        "Observed_Agreement": agreement,
+        "Cohen_Kappa": kap,
+    })
+
+agreement_by_stratum = pd.DataFrame(
+    agreement_rows
+)
+
+display(agreement_by_stratum)
+
+agreement_by_stratum.to_csv(
+    TABLE_DIR / "04_Reviewer_Agreement_By_Stratum.csv",
+    index=False,
+)
+
+=== CELL 19 (markdown) ===
+## 9. Build consensus/adjudication dataset
+
+Rules:
+
+- Single-reviewed record → retain that review as the available reviewed decision.
+- Double-reviewed record with identical decision and, for `Correct`, identical corrected value → consensus.
+- Double-reviewed record with disagreement → **do not automatically choose**; export to a separate adjudication queue.
+
+=== CELL 20 (code) ===
+def decision_value_key(row):
+    decision = str(
+        row["Reviewer_Decision"]
+    ).strip()
+
+    if decision == "Correct":
+        corrected = str(
+            row["Reviewer_Corrected_Value"]
+        ).strip().casefold()
+
+        return f"Correct::{corrected}"
+
+    return decision
+
+reviews["Decision_Value_Key"] = reviews.apply(
+    decision_value_key,
+    axis=1,
+)
+
+adjudicated_rows = []
+disagreement_rows = []
+
+for validation_id, group in reviews.groupby(
+    "Validation_Record_ID",
+    dropna=False,
+):
+    group = group.copy()
+
+    keys = (
+        group["Decision_Value_Key"]
+        .dropna()
+        .unique()
+    )
+
+    if len(group) == 1:
+        selected = group.iloc[0]
+
+        status = "Single_Reviewed"
+
+        final_decision = selected[
+            "Reviewer_Decision"
+        ]
+
+        final_value = (
+            selected["Candidate_Value"]
+            if final_decision == "Accept"
+            else selected["Reviewer_Corrected_Value"]
+            if final_decision == "Correct"
+            else pd.NA
+        )
+
+    elif len(keys) == 1:
+        selected = group.iloc[0]
+
+        status = "Double_Reviewed_Consensus"
+
+        final_decision = selected[
+            "Reviewer_Decision"
+        ]
+
+        final_value = (
+            selected["Candidate_Value"]
+            if final_decision == "Accept"
+            else selected["Reviewer_Corrected_Value"]
+            if final_decision == "Correct"
+            else pd.NA
+        )
+
+    else:
+        selected = group.iloc[0]
+
+        status = "Reviewer_Disagreement"
+
+        final_decision = pd.NA
+        final_value = pd.NA
+
+        for _, row in group.iterrows():
+            disagreement_rows.append(
+                row.to_dict()
+            )
+
+    output = selected.to_dict()
+
+    output.update({
+        "Final_Review_Status": status,
+        "Final_Decision": final_decision,
+        "Final_Validated_Value": final_value,
+        "Number_of_Reviews": len(group),
+        "Reviewer_Decisions_All": " | ".join(
+            group[
+                "Reviewer_Decision"
+            ].astype(str)
+        ),
+        "Reviewer_Names_All": " | ".join(
+            group[
+                "Reviewer_Name"
+            ].astype(str)
+        ),
+    })
+
+    adjudicated_rows.append(output)
+
+ground_truth = pd.DataFrame(
+    adjudicated_rows
+)
+
+disagreement_queue = pd.DataFrame(
+    disagreement_rows
+)
+
+ground_truth.to_csv(
+    TABLE_DIR / "05_Adjudicated_Ground_Truth.csv",
+    index=False,
+)
+
+disagreement_queue.to_csv(
+    AUDIT_DIR / "01_Reviewer_Disagreement_Queue.csv",
+    index=False,
+)
+
+print("Ground-truth records:", f"{len(ground_truth):,}")
+print(
+    "Consensus/single-reviewed records:",
+    f"{ground_truth['Final_Decision'].notna().sum():,}",
+)
+print(
+    "Records requiring adjudication:",
+    f"{ground_truth['Final_Decision'].isna().sum():,}",
+)
+
+display(
+    ground_truth[
+        "Final_Review_Status"
+    ].value_counts(dropna=False)
+)
+
+=== CELL 21 (markdown) ===
+## 10. NLP performance — metrics supported by the current design
+
+### Definitions
+
+For the **positive extraction validation sample**:
+
+- `Accept` = exact extraction judged correct.
+- `Correct` = concept was recoverable but pipeline output required correction.
+- `Reject` = false-positive extraction.
+- `Insufficient_Evidence` / `Not_Applicable` = excluded from the primary precision denominator and reported separately.
+
+Two precision-style endpoints are reported:
+
+1. **Exact extraction precision** = Accept / (Accept + Correct + Reject)  
+2. **Semantic validity rate** = (Accept + Correct) / (Accept + Correct + Reject)
+
+The second is useful when a correction preserves the underlying extracted concept but fixes normalization/value specificity.
+
+Recall and F1 are intentionally not fabricated.
+
+=== CELL 22 (code) ===
+from statsmodels.stats.proportion import proportion_confint
+
+nlp = ground_truth.loc[
+    ground_truth[
+        "Validation_Domain"
+    ].eq("Publication_NLP")
+    & ground_truth[
+        "Final_Decision"
+    ].notna()
+].copy()
+
+nlp["Evaluable"] = nlp[
+    "Final_Decision"
+].isin([
+    "Accept",
+    "Correct",
+    "Reject",
+])
+
+nlp_eval = nlp.loc[
+    nlp["Evaluable"]
+].copy()
+
+nlp_eval["Exact_Correct"] = (
+    nlp_eval[
+        "Final_Decision"
+    ].eq("Accept")
+)
+
+nlp_eval["Semantically_Valid"] = (
+    nlp_eval[
+        "Final_Decision"
+    ].isin([
+        "Accept",
+        "Correct",
+    ])
+)
+
+nlp_eval["False_Positive"] = (
+    nlp_eval[
+        "Final_Decision"
+    ].eq("Reject")
+)
+
+nlp_eval["Correction_Required"] = (
+    nlp_eval[
+        "Final_Decision"
+    ].eq("Correct")
+)
+
+def proportion_with_wilson(successes, total):
+    if total == 0:
+        return np.nan, np.nan, np.nan
+
+    value = successes / total
+
+    low, high = proportion_confint(
+        successes,
+        total,
+        alpha=CONFIG["alpha"],
+        method="wilson",
+    )
+
+    return value, low, high
+
+overall_metrics = []
+
+for metric_name, col in [
+    ("Exact_extraction_precision", "Exact_Correct"),
+    ("Semantic_validity_rate", "Semantically_Valid"),
+    ("False_positive_rate", "False_Positive"),
+    ("Correction_rate", "Correction_Required"),
+]:
+    successes = int(
+        nlp_eval[col].sum()
+    )
+
+    total = len(nlp_eval)
+
+    value, low, high = proportion_with_wilson(
+        successes,
+        total,
+    )
+
+    overall_metrics.append({
+        "Metric": metric_name,
+        "Numerator": successes,
+        "Denominator": total,
+        "Value": value,
+        "CI_Low_95": low,
+        "CI_High_95": high,
+    })
+
+for metric_name in [
+    "Recall",
+    "Specificity",
+    "Conventional_accuracy",
+    "F1_score",
+]:
+    overall_metrics.append({
+        "Metric": metric_name,
+        "Numerator": np.nan,
+        "Denominator": np.nan,
+        "Value": np.nan,
+        "CI_Low_95": np.nan,
+        "CI_High_95": np.nan,
+        "Reason_Not_Estimable": (
+            "Positive extraction validation does not "
+            "contain an independently annotated set of "
+            "missed/negative examples."
+        ),
+    })
+
+nlp_performance_overall = pd.DataFrame(
+    overall_metrics
+)
+
+display(nlp_performance_overall)
+
+nlp_performance_overall.to_csv(
+    TABLE_DIR / "06_NLP_Performance_Overall.csv",
+    index=False,
+)
+
+=== CELL 23 (markdown) ===
+## 11. NLP performance by evidence category
+
+=== CELL 24 (code) ===
+category_rows = []
+
+for category, group in nlp.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+    evaluable = group.loc[
+        group["Final_Decision"].isin([
+            "Accept",
+            "Correct",
+            "Reject",
+        ])
+    ]
+
+    n = len(evaluable)
+
+    accept = int(
+        evaluable[
+            "Final_Decision"
+        ].eq("Accept").sum()
+    )
+
+    correct = int(
+        evaluable[
+            "Final_Decision"
+        ].eq("Correct").sum()
+    )
+
+    reject = int(
+        evaluable[
+            "Final_Decision"
+        ].eq("Reject").sum()
+    )
+
+    exact, exact_low, exact_high = (
+        proportion_with_wilson(
+            accept,
+            n,
+        )
+    )
+
+    semantic, semantic_low, semantic_high = (
+        proportion_with_wilson(
+            accept + correct,
+            n,
+        )
+    )
+
+    category_rows.append({
+        "Evidence_Category": category,
+        "Reviewed": len(group),
+        "Evaluable": n,
+        "Accept": accept,
+        "Correct": correct,
+        "Reject": reject,
+        "Indeterminate": int(
+            len(group) - n
+        ),
+        "Exact_Precision": exact,
+        "Exact_Precision_CI_Low": exact_low,
+        "Exact_Precision_CI_High": exact_high,
+        "Semantic_Validity": semantic,
+        "Semantic_Validity_CI_Low": semantic_low,
+        "Semantic_Validity_CI_High": semantic_high,
+    })
+
+nlp_by_category = pd.DataFrame(
+    category_rows
+).sort_values(
+    "Semantic_Validity",
+    ascending=False,
+)
+
+display(nlp_by_category)
+
+nlp_by_category.to_csv(
+    TABLE_DIR / "07_NLP_Performance_By_Category.csv",
+    index=False,
+)
+
+=== CELL 25 (markdown) ===
+## 12. Post-stratified estimate of overall NLP validity
+
+Because the NLP sample was stratified, the raw 513-row average need not represent the full eligible Phase 4 population.  
+This section loads the Phase 5 v4 full NLP disposition table and weights each reviewed stratum by its population size.
+
+Strata: `Evidence_Category × Confidence_Band × Source_Type`.
+
+=== CELL 26 (code) ===
+FULL_NLP_CANDIDATES = [
+    PHASE5_DIR / "02_NLP_Unique_Automated_Disposition.csv",
+    PHASE5_DIR / "02_NLP_Unique_Automated_Disposition.csv",
+]
+
+full_nlp_path = next(
+    (
+        p for p in FULL_NLP_CANDIDATES
+        if p.exists()
+    ),
+    None,
+)
+
+weighted_summary = pd.DataFrame()
+
+if full_nlp_path is None:
+    print(
+        "Full NLP disposition file not found. "
+        "Skipping post-stratified weighting."
+    )
+
+else:
+    full_nlp = pd.read_csv(
+        full_nlp_path,
+        low_memory=False,
+    )
+
+    for col in [
+        "Evidence_Category",
+        "Confidence_Band",
+        "Source_Type",
+        "Automated_Disposition",
+    ]:
+        if col not in full_nlp.columns:
+            full_nlp[col] = pd.NA
+
+    population = full_nlp.loc[
+        full_nlp[
+            "Automated_Disposition"
+        ].eq("Eligible_For_Sampling")
+    ].copy()
+
+    strata_cols = [
+        "Evidence_Category",
+        "Confidence_Band",
+        "Source_Type",
+    ]
+
+    pop_counts = (
+        population
+        .groupby(
+            strata_cols,
+            dropna=False,
+        )
+        .size()
+        .reset_index(
+            name="Population_N"
+        )
+    )
+
+    sample_stats = (
+        nlp_eval
+        .groupby(
+            strata_cols,
+            dropna=False,
+        )
+        .agg(
+            Sample_N=(
+                "Validation_Record_ID",
+                "nunique",
+            ),
+            Exact_Precision=(
+                "Exact_Correct",
+                "mean",
+            ),
+            Semantic_Validity=(
+                "Semantically_Valid",
+                "mean",
+            ),
+        )
+        .reset_index()
+    )
+
+    weighted_summary = pop_counts.merge(
+        sample_stats,
+        on=strata_cols,
+        how="left",
+    )
+
+    covered = weighted_summary.loc[
+        weighted_summary[
+            "Sample_N"
+        ].fillna(0) > 0
+    ].copy()
+
+    if not covered.empty:
+        weighted_exact = np.average(
+            covered[
+                "Exact_Precision"
+            ],
+            weights=covered[
+                "Population_N"
+            ],
+        )
+
+        weighted_semantic = np.average(
+            covered[
+                "Semantic_Validity"
+            ],
+            weights=covered[
+                "Population_N"
+            ],
+        )
+
+        coverage_fraction = (
+            covered[
+                "Population_N"
+            ].sum()
+            / population.shape[0]
+        )
+
+        print(
+            "Post-stratified exact precision:",
+            round(weighted_exact, 4),
+        )
+
+        print(
+            "Post-stratified semantic validity:",
+            round(weighted_semantic, 4),
+        )
+
+        print(
+            "Eligible population represented by sampled strata:",
+            round(coverage_fraction, 4),
+        )
+
+    display(weighted_summary)
+
+    weighted_summary.to_csv(
+        TABLE_DIR
+        / "08_NLP_PostStratification_Strata.csv",
+        index=False,
+    )
+
+=== CELL 27 (markdown) ===
+## 13. Confidence calibration diagnostics
+
+=== CELL 28 (code) ===
+from scipy.stats import spearmanr
+from sklearn.metrics import (
+    roc_auc_score,
+    brier_score_loss,
+)
+
+calibration = (
+    nlp_eval
+    .groupby(
+        "Confidence_Score",
+        dropna=False,
+    )
+    .agg(
+        N=(
+            "Validation_Record_ID",
+            "nunique",
+        ),
+        Empirical_Exact_Precision=(
+            "Exact_Correct",
+            "mean",
+        ),
+        Empirical_Semantic_Validity=(
+            "Semantically_Valid",
+            "mean",
+        ),
+    )
+    .reset_index()
+    .sort_values(
+        "Confidence_Score"
+    )
+)
+
+display(calibration)
+
+valid_scores = nlp_eval.loc[
+    nlp_eval["Confidence_Score"].notna()
+].copy()
+
+if (
+    len(valid_scores) >= 3
+    and valid_scores[
+        "Confidence_Score"
+    ].nunique() >= 2
+):
+    rho, rho_p = spearmanr(
+        valid_scores[
+            "Confidence_Score"
+        ],
+        valid_scores[
+            "Semantically_Valid"
+        ].astype(int),
+    )
+
+    try:
+        auc = roc_auc_score(
+            valid_scores[
+                "Semantically_Valid"
+            ].astype(int),
+            valid_scores[
+                "Confidence_Score"
+            ],
+        )
+    except ValueError:
+        auc = np.nan
+
+    brier = brier_score_loss(
+        valid_scores[
+            "Semantically_Valid"
+        ].astype(int),
+        valid_scores[
+            "Confidence_Score"
+        ],
+    )
+
+else:
+    rho = rho_p = auc = brier = np.nan
+
+calibration_metrics = pd.DataFrame([
+    {
+        "Metric": "Spearman_confidence_vs_correctness",
+        "Value": rho,
+        "P_Value": rho_p,
+    },
+    {
+        "Metric": "ROC_AUC_confidence",
+        "Value": auc,
+        "P_Value": np.nan,
+    },
+    {
+        "Metric": "Brier_score_diagnostic",
+        "Value": brier,
+        "P_Value": np.nan,
+    },
+])
+
+display(calibration_metrics)
+
+calibration.to_csv(
+    TABLE_DIR / "09_Confidence_Calibration.csv",
+    index=False,
+)
+
+calibration_metrics.to_csv(
+    TABLE_DIR / "10_Confidence_Calibration_Metrics.csv",
+    index=False,
+)
+
+=== CELL 29 (markdown) ===
+## 14. Confidence-threshold sensitivity analysis
+
+This evaluates the decision rule:
+
+> "Automatically accept NLP extraction if `Confidence_Score ≥ threshold`."
+
+For each threshold, it reports:
+
+- number and fraction of reviewed extractions that would be automatically retained;
+- empirical semantic validity among retained records;
+- empirical false-positive rate among retained records;
+- number of valid reviewed records lost below threshold.
+
+This is a **threshold sensitivity analysis**, not a recall estimate of the underlying NLP extraction system.
+
+=== CELL 30 (code) ===
+threshold_rows = []
+
+for threshold in CONFIG["threshold_grid"]:
+    retained = nlp_eval.loc[
+        nlp_eval[
+            "Confidence_Score"
+        ].ge(threshold)
+    ].copy()
+
+    excluded = nlp_eval.loc[
+        ~nlp_eval[
+            "Confidence_Score"
+        ].ge(threshold)
+    ].copy()
+
+    n_retained = len(retained)
+
+    if n_retained:
+        retained_validity = (
+            retained[
+                "Semantically_Valid"
+            ].mean()
+        )
+
+        retained_fp = (
+            retained[
+                "False_Positive"
+            ].mean()
+        )
+
+    else:
+        retained_validity = np.nan
+        retained_fp = np.nan
+
+    valid_lost = int(
+        excluded[
+            "Semantically_Valid"
+        ].sum()
+    )
+
+    threshold_rows.append({
+        "Threshold": threshold,
+        "Reviewed_Retained_N": n_retained,
+        "Reviewed_Retained_Fraction": (
+            n_retained / len(nlp_eval)
+            if len(nlp_eval)
+            else np.nan
+        ),
+        "Empirical_Validity_Among_Retained": retained_validity,
+        "Empirical_FP_Rate_Among_Retained": retained_fp,
+        "Valid_Reviewed_Records_Lost_Below_Threshold": valid_lost,
+    })
+
+threshold_sensitivity = pd.DataFrame(
+    threshold_rows
+)
+
+display(threshold_sensitivity)
+
+threshold_sensitivity.to_csv(
+    TABLE_DIR / "11_Threshold_Sensitivity.csv",
+    index=False,
+)
+
+=== CELL 31 (markdown) ===
+## 15. Validation-layer ablation analysis
+
+This is deliberately named **validation-layer ablation**.
+
+It evaluates the contribution of observable validation controls in the reviewed dataset. It does **not** claim to reproduce a full Phase 4 extraction-engine ablation.
+
+The tested variants are:
+
+- Full reviewed rule set.
+- Without candidate-in-sentence check.
+- Without negation guard.
+- Without confidence threshold.
+- Confidence-only rule.
+
+A true extraction-engine ablation would require re-running Phase 4 from the source corpus with each extraction component disabled. A manifest for that experiment is exported later.
+
+=== CELL 32 (code) ===
+def clean_text(value):
+    if pd.isna(value):
+        return ""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value).strip().casefold(),
+    )
+
+NEGATION = re.compile(
+    r"\b(?:no|not|neither|without|absence of|"
+    r"did not|was not|were not)\b",
+    flags=re.I,
+)
+
+ablation = nlp_eval.copy()
+
+ablation["Candidate_In_Evidence"] = ablation.apply(
+    lambda row: (
+        clean_text(row["Candidate_Value"])
+        in clean_text(row["Evidence_Text"])
+        if clean_text(row["Candidate_Value"])
+        else False
+    ),
+    axis=1,
+)
+
+ablation["Negation_Cue"] = (
+    ablation[
+        "Evidence_Text"
+    ]
+    .fillna("")
+    .astype(str)
+    .map(
+        lambda text: bool(
+            NEGATION.search(text)
+        )
+    )
+)
+
+# Use 0.66 as a data-driven reference only for this
+# validation-layer experiment, not as a final chosen threshold.
+reference_threshold = float(
+    ablation[
+        "Confidence_Score"
+    ].median()
+)
+
+variants = {
+    "Full_validation_layer": (
+        ablation["Candidate_In_Evidence"]
+        & ~ablation["Negation_Cue"]
+        & ablation[
+            "Confidence_Score"
+        ].ge(reference_threshold)
+    ),
+    "Without_candidate_in_sentence_check": (
+        ~ablation["Negation_Cue"]
+        & ablation[
+            "Confidence_Score"
+        ].ge(reference_threshold)
+    ),
+    "Without_negation_guard": (
+        ablation["Candidate_In_Evidence"]
+        & ablation[
+            "Confidence_Score"
+        ].ge(reference_threshold)
+    ),
+    "Without_confidence_threshold": (
+        ablation["Candidate_In_Evidence"]
+        & ~ablation["Negation_Cue"]
+    ),
+    "Confidence_only": (
+        ablation[
+            "Confidence_Score"
+        ].ge(reference_threshold)
+    ),
+}
+
+ablation_rows = []
+
+for variant, prediction in variants.items():
+    selected = ablation.loc[
+        prediction
+    ]
+
+    n = len(selected)
+
+    if n:
+        validity = selected[
+            "Semantically_Valid"
+        ].mean()
+
+        fp_rate = selected[
+            "False_Positive"
+        ].mean()
+
+    else:
+        validity = np.nan
+        fp_rate = np.nan
+
+    valid_selected = int(
+        selected[
+            "Semantically_Valid"
+        ].sum()
+    )
+
+    all_valid = int(
+        ablation[
+            "Semantically_Valid"
+        ].sum()
+    )
+
+    valid_capture = (
+        valid_selected / all_valid
+        if all_valid
+        else np.nan
+    )
+
+    ablation_rows.append({
+        "Variant": variant,
+        "Reference_Threshold": reference_threshold,
+        "Selected_N": n,
+        "Selected_Fraction": (
+            n / len(ablation)
+            if len(ablation)
+            else np.nan
+        ),
+        "Empirical_Validity": validity,
+        "False_Positive_Rate": fp_rate,
+        "Reviewed_Valid_Capture": valid_capture,
+    })
+
+validation_layer_ablation = pd.DataFrame(
+    ablation_rows
+)
+
+full_row = validation_layer_ablation.loc[
+    validation_layer_ablation[
+        "Variant"
+    ].eq("Full_validation_layer")
+]
+
+if not full_row.empty:
+    full_validity = float(
+        full_row[
+            "Empirical_Validity"
+        ].iloc[0]
+    )
+
+    validation_layer_ablation[
+        "Delta_Validity_vs_Full"
+    ] = (
+        validation_layer_ablation[
+            "Empirical_Validity"
+        ]
+        - full_validity
+    )
+
+display(validation_layer_ablation)
+
+validation_layer_ablation.to_csv(
+    TABLE_DIR / "12_Validation_Layer_Ablation.csv",
+    index=False,
+)
+
+=== CELL 33 (markdown) ===
+## 16. Error analysis
+
+=== CELL 34 (code) ===
+nlp_errors = nlp.loc[
+    nlp[
+        "Final_Decision"
+    ].isin([
+        "Reject",
+        "Correct",
+        "Insufficient_Evidence",
+        "Not_Applicable",
+    ])
+].copy()
+
+def infer_error_type(row):
+    decision = row.get(
+        "Final_Decision"
+    )
+
+    category = str(
+        row.get(
+            "Evidence_Category",
+            ""
+        )
+    )
+
+    candidate = clean_text(
+        row.get(
+            "Candidate_Value"
+        )
+    )
+
+    evidence = clean_text(
+        row.get(
+            "Evidence_Text"
+        )
+    )
+
+    notes = clean_text(
+        row.get(
+            "Reviewer_Notes"
+        )
+    )
+
+    if decision == "Correct":
+        return "Normalization_or_value_specificity"
+
+    if decision == "Insufficient_Evidence":
+        return "Insufficient_context_or_evidence"
+
+    if "negat" in notes or bool(
+        NEGATION.search(evidence)
+    ):
+        return "Negation_or_assertion_scope"
+
+    if category == "Geography":
+        return "Geography_context_error"
+
+    if category in {
+        "Host",
+        "Isolation_Source",
+        "Infection_Status",
+        "Clinical_Outcome",
+    }:
+        return "Context_or_scope_error"
+
+    if candidate and candidate not in evidence:
+        return "Candidate_not_explicitly_supported"
+
+    return "Other_false_positive_or_context_error"
+
+nlp_errors["Error_Type"] = (
+    nlp_errors.apply(
+        infer_error_type,
+        axis=1,
+    )
+)
+
+error_summary = (
+    nlp_errors
+    .groupby(
+        [
+            "Evidence_Category",
+            "Error_Type",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Error_Count"
+    )
+    .sort_values(
+        "Error_Count",
+        ascending=False,
+    )
+)
+
+display(error_summary.head(50))
+
+nlp_errors.to_csv(
+    AUDIT_DIR / "02_NLP_Error_Records.csv",
+    index=False,
+)
+
+error_summary.to_csv(
+    TABLE_DIR / "13_NLP_Error_Analysis.csv",
+    index=False,
+)
+
+=== CELL 35 (markdown) ===
+## 17. Metadata-conflict adjudication summary
+
+=== CELL 36 (code) ===
+metadata = ground_truth.loc[
+    ground_truth[
+        "Validation_Domain"
+    ].eq("Genome_Metadata")
+].copy()
+
+metadata_summary = (
+    metadata
+    .groupby(
+        [
+            "Field",
+            "Final_Decision",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Records"
+    )
+)
+
+display(metadata_summary)
+
+metadata_summary.to_csv(
+    TABLE_DIR / "14_Metadata_Adjudication_Summary.csv",
+    index=False,
+)
+
+=== CELL 37 (markdown) ===
+## 18. Apply validated genome-metadata decisions to the genome master
+
+Only `Genome_Metadata` records with final decisions `Accept` or `Correct` are allowed to modify the genome master.
+
+Publication-level NLP records remain publication evidence unless an explicit genome-level linkage is separately validated.
+
+=== CELL 38 (code) ===
+GENOME_MASTER_CANDIDATES = [
+    PHASE3_DIR / "01_Final_Genome_Metadata.csv",
+    PHASE5_DIR / "01_Phase3C_Evidence_Enriched_Review.csv",
+]
+
+genome_master_path = (
+    PHASE3_DIR / "01_Final_Genome_Metadata.csv"
+)
+
+if not genome_master_path.exists():
+    raise FileNotFoundError(
+        f"Genome master missing: {genome_master_path}"
+    )
+
+genomes = pd.read_csv(
+    genome_master_path,
+    low_memory=False,
+)
+
+assert genomes[
+    "Genome_ID"
+].is_unique
+
+accepted_metadata = metadata.loc[
+    metadata[
+        "Final_Decision"
+    ].isin([
+        "Accept",
+        "Correct",
+    ])
+    & metadata[
+        "Final_Validated_Value"
+    ].notna()
+    & metadata[
+        "Genome_ID"
+    ].notna()
+].copy()
+
+duplicate_keys = (
+    accepted_metadata
+    .duplicated(
+        [
+            "Genome_ID",
+            "Field",
+        ],
+        keep=False,
+    )
+)
+
+if duplicate_keys.any():
+    display(
+        accepted_metadata.loc[
+            duplicate_keys
+        ].sort_values(
+            [
+                "Genome_ID",
+                "Field",
+            ]
+        )
+    )
+
+    raise ValueError(
+        "Duplicate accepted genome-field decisions detected."
+    )
+
+validated_genomes = genomes.copy()
+
+for field in accepted_metadata[
+    "Field"
+].dropna().unique():
+    mapping = (
+        accepted_metadata.loc[
+            accepted_metadata[
+                "Field"
+            ].eq(field)
+        ]
+        .set_index("Genome_ID")[
+            "Final_Validated_Value"
+        ]
+    )
+
+    reviewed_column = (
+        f"Phase5B_Reviewed_{field}"
+    )
+
+    final_column = (
+        f"Phase5B_Final_{field}"
+    )
+
+    resolved_column = (
+        f"Resolved_{field}"
+    )
+
+    validated_genomes[
+        reviewed_column
+    ] = (
+        validated_genomes[
+            "Genome_ID"
+        ].map(mapping)
+    )
+
+    if resolved_column in validated_genomes.columns:
+        validated_genomes[
+            final_column
+        ] = (
+            validated_genomes[
+                reviewed_column
+            ]
+            .combine_first(
+                validated_genomes[
+                    resolved_column
+                ]
+            )
+        )
+
+    else:
+        validated_genomes[
+            final_column
+        ] = (
+            validated_genomes[
+                reviewed_column
+            ]
+        )
+
+reviewed_cols = [
+    c for c in validated_genomes.columns
+    if c.startswith(
+        "Phase5B_Reviewed_"
+    )
+]
+
+validated_genomes[
+    "Phase5B_Reviewed_Update_Available"
+] = (
+    validated_genomes[
+        reviewed_cols
+    ].notna().any(axis=1)
+    if reviewed_cols
+    else False
+)
+
+print("Genome rows:", f"{len(validated_genomes):,}")
+print(
+    "Accepted/corrected metadata decisions:",
+    f"{len(accepted_metadata):,}",
+)
+print(
+    "Genomes receiving reviewed metadata updates:",
+    f"{validated_genomes['Phase5B_Reviewed_Update_Available'].sum():,}",
+)
+
+=== CELL 39 (markdown) ===
+## 19. Build candidate downstream cohorts
+
+These are **candidate** cohorts only.  
+Genome download/QC in Phases 6–7 remains necessary before a genome enters the final genomic-analysis cohort.
+
+=== CELL 40 (code) ===
+def best_field_column(df, field):
+    candidates = [
+        f"Phase5B_Final_{field}",
+        f"Resolved_{field}",
+        field,
+    ]
+
+    for col in candidates:
+        if col in df.columns:
+            return col
+
+    return None
+
+country_col = best_field_column(
+    validated_genomes,
+    "Country",
+)
+
+date_col = best_field_column(
+    validated_genomes,
+    "Collection_Date",
+)
+
+host_col = best_field_column(
+    validated_genomes,
+    "Host",
+)
+
+source_col = best_field_column(
+    validated_genomes,
+    "Isolation_Source",
+)
+
+validated_genomes[
+    "Candidate_Global_Trend_Cohort"
+] = True
+
+if country_col:
+    validated_genomes[
+        "Candidate_Global_Trend_Cohort"
+    ] &= validated_genomes[
+        country_col
+    ].notna()
+
+if date_col:
+    validated_genomes[
+        "Candidate_Global_Trend_Cohort"
+    ] &= validated_genomes[
+        date_col
+    ].notna()
+
+validated_genomes[
+    "Candidate_OneHealth_Cohort"
+] = True
+
+if host_col:
+    validated_genomes[
+        "Candidate_OneHealth_Cohort"
+    ] &= validated_genomes[
+        host_col
+    ].notna()
+
+if source_col:
+    validated_genomes[
+        "Candidate_OneHealth_Cohort"
+    ] &= validated_genomes[
+        source_col
+    ].notna()
+
+assembly_col = (
+    "Assembly_Accession"
+    if "Assembly_Accession"
+    in validated_genomes.columns
+    else None
+)
+
+validated_genomes[
+    "Candidate_Genome_Download"
+] = (
+    validated_genomes[
+        assembly_col
+    ].notna()
+    if assembly_col
+    else False
+)
+
+cohort_summary = pd.DataFrame([
+    {
+        "Candidate_Cohort": "Genome_Download",
+        "Genome_Count": int(
+            validated_genomes[
+                "Candidate_Genome_Download"
+            ].sum()
+        ),
+        "Interpretation": (
+            "Has assembly accession; "
+            "subject to Phase 6 download and Phase 7 QC."
+        ),
+    },
+    {
+        "Candidate_Cohort": "Global_AMR_Trend",
+        "Genome_Count": int(
+            validated_genomes[
+                "Candidate_Global_Trend_Cohort"
+            ].sum()
+        ),
+        "Interpretation": (
+            "Has country and collection date; "
+            "subject to genome/QC and downstream AMR calls."
+        ),
+    },
+    {
+        "Candidate_Cohort": "One_Health",
+        "Genome_Count": int(
+            validated_genomes[
+                "Candidate_OneHealth_Cohort"
+            ].sum()
+        ),
+        "Interpretation": (
+            "Has host and isolation source; "
+            "subject to genome/QC and source harmonization."
+        ),
+    },
+])
+
+display(cohort_summary)
+
+cohort_summary.to_csv(
+    TABLE_DIR / "15_Candidate_Cohort_Summary.csv",
+    index=False,
+)
+
+=== CELL 41 (markdown) ===
+## 20. True extraction-engine ablation manifest
+
+=== CELL 42 (code) ===
+true_ablation_manifest = pd.DataFrame([
+    {
+        "Ablation_ID": "FULL",
+        "Component_Disabled": "None",
+        "Required_ReRun": "Phase4 NLP extraction",
+        "Interpretation": "Reference full pipeline.",
+    },
+    {
+        "Ablation_ID": "NO_NEGATION",
+        "Component_Disabled": "Negation detection",
+        "Required_ReRun": "Phase4 NLP extraction",
+        "Interpretation": (
+            "Quantifies false positives prevented "
+            "by negation handling."
+        ),
+    },
+    {
+        "Ablation_ID": "NO_NORMALIZATION",
+        "Component_Disabled": "Synonym/value normalization",
+        "Required_ReRun": "Phase4 NLP extraction",
+        "Interpretation": (
+            "Quantifies contribution of terminology normalization."
+        ),
+    },
+    {
+        "Ablation_ID": "NO_CONFIDENCE",
+        "Component_Disabled": "Confidence scoring/filtering",
+        "Required_ReRun": "Phase4 decision layer",
+        "Interpretation": (
+            "Quantifies value of confidence-based triage."
+        ),
+    },
+    {
+        "Ablation_ID": "ABSTRACT_ONLY",
+        "Component_Disabled": "PMC full-text evidence",
+        "Required_ReRun": "Phase4 extraction on abstracts only",
+        "Interpretation": (
+            "Quantifies gain from open-access full text."
+        ),
+    },
+    {
+        "Ablation_ID": "NO_SUPPLEMENT",
+        "Component_Disabled": "Supplementary-table evidence",
+        "Required_ReRun": "Phase3B/Phase4 evidence integration",
+        "Interpretation": (
+            "Quantifies contribution of supplementary data."
+        ),
+    },
+    {
+        "Ablation_ID": "NO_EXACT_ID_LINKAGE",
+        "Component_Disabled": "Exact Assembly/BioSample linkage",
+        "Required_ReRun": "Phase3B metadata linkage",
+        "Interpretation": (
+            "Tests importance of accession-level provenance."
+        ),
+    },
+])
+
+display(true_ablation_manifest)
+
+true_ablation_manifest.to_csv(
+    TABLE_DIR / "16_True_Ablation_ReRun_Manifest.csv",
+    index=False,
+)
+
+=== CELL 43 (markdown) ===
+## 21. Optional recall/F1 extension
+
+Do not run this section unless you create a separate manually annotated corpus containing sentences/records where reviewers annotate **all relevant entities**, including entities the NLP missed.
+
+Required columns:
+
+- `Gold_Record_ID`
+- `Evidence_Category`
+- `Gold_Entity`
+- `Pipeline_Extracted` (`True/False`)
+- `Pipeline_Entity`
+- `Gold_Positive` (`True/False`)
+
+Once such a gold-standard negative/missed-evidence audit exists, recall and F1 can be computed correctly.
+
+=== CELL 44 (code) ===
+GOLD_RECALL_FILE = (
+    PHASE5B_DIR
+    / "Gold_Standard_Recall_Audit.csv"
+)
+
+if not GOLD_RECALL_FILE.exists():
+    print(
+        "Recall/F1 audit file not present. "
+        "This is expected for the current positive-only validation design."
+    )
+
+else:
+    recall_gold = pd.read_csv(
+        GOLD_RECALL_FILE,
+        low_memory=False,
+    )
+
+    required = {
+        "Gold_Record_ID",
+        "Evidence_Category",
+        "Gold_Positive",
+        "Pipeline_Extracted",
+    }
+
+    missing = (
+        required
+        - set(recall_gold.columns)
+    )
+
+    if missing:
+        raise ValueError(
+            "Recall audit missing columns: "
+            + ", ".join(sorted(missing))
+        )
+
+    recall_gold["Gold_Positive"] = (
+        recall_gold[
+            "Gold_Positive"
+        ].astype(bool)
+    )
+
+    recall_gold["Pipeline_Extracted"] = (
+        recall_gold[
+            "Pipeline_Extracted"
+        ].astype(bool)
+    )
+
+    tp = int(
+        (
+            recall_gold["Gold_Positive"]
+            & recall_gold["Pipeline_Extracted"]
+        ).sum()
+    )
+
+    fn = int(
+        (
+            recall_gold["Gold_Positive"]
+            & ~recall_gold["Pipeline_Extracted"]
+        ).sum()
+    )
+
+    recall = (
+        tp / (tp + fn)
+        if (tp + fn)
+        else np.nan
+    )
+
+    # Use the empirically validated semantic precision
+    # from the positive extraction review as the precision term.
+    semantic_precision = float(
+        nlp_eval[
+            "Semantically_Valid"
+        ].mean()
+    )
+
+    f1 = (
+        2
+        * semantic_precision
+        * recall
+        / (
+            semantic_precision
+            + recall
+        )
+        if (
+            pd.notna(semantic_precision)
+            and pd.notna(recall)
+            and (
+                semantic_precision
+                + recall
+            ) > 0
+        )
+        else np.nan
+    )
+
+    recall_results = pd.DataFrame([
+        {
+            "Metric": "Recall",
+            "Value": recall,
+            "TP": tp,
+            "FN": fn,
+        },
+        {
+            "Metric": "F1",
+            "Value": f1,
+            "TP": tp,
+            "FN": fn,
+        },
+    ])
+
+    display(recall_results)
+
+    recall_results.to_csv(
+        TABLE_DIR / "17_Recall_F1_Results.csv",
+        index=False,
+    )
+
+=== CELL 45 (markdown) ===
+## 22. Generate manuscript-quality figures
+
+=== CELL 46 (code) ===
+import matplotlib.pyplot as plt
+
+# Figure 1 — NLP semantic validity by category
+plot_df = (
+    nlp_by_category
+    .sort_values(
+        "Semantic_Validity"
+    )
+)
+
+fig, ax = plt.subplots(
+    figsize=(9, 6)
+)
+
+ax.barh(
+    plot_df[
+        "Evidence_Category"
+    ].astype(str),
+    plot_df[
+        "Semantic_Validity"
+    ],
+)
+
+ax.set_xlabel(
+    "Semantic validity proportion"
+)
+
+ax.set_ylabel(
+    "Evidence category"
+)
+
+ax.set_xlim(
+    0,
+    1.05,
+)
+
+ax.set_title(
+    "Human-validated NLP performance by evidence category"
+)
+
+fig.tight_layout()
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_NLP_Validity_By_Category.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_NLP_Validity_By_Category.pdf",
+    bbox_inches="tight",
+)
+
+plt.show()
+
+
+# Figure 2 — threshold sensitivity
+fig, ax = plt.subplots(
+    figsize=(8, 5)
+)
+
+ax.plot(
+    threshold_sensitivity[
+        "Threshold"
+    ],
+    threshold_sensitivity[
+        "Empirical_Validity_Among_Retained"
+    ],
+    marker="o",
+    label="Validity among retained",
+)
+
+ax.plot(
+    threshold_sensitivity[
+        "Threshold"
+    ],
+    threshold_sensitivity[
+        "Reviewed_Retained_Fraction"
+    ],
+    marker="o",
+    label="Reviewed fraction retained",
+)
+
+ax.set_xlabel(
+    "Confidence threshold"
+)
+
+ax.set_ylabel(
+    "Proportion"
+)
+
+ax.set_ylim(
+    0,
+    1.05,
+)
+
+ax.set_title(
+    "Confidence-threshold sensitivity"
+)
+
+ax.legend()
+
+fig.tight_layout()
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_Threshold_Sensitivity.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_Threshold_Sensitivity.pdf",
+    bbox_inches="tight",
+)
+
+plt.show()
+
+=== CELL 47 (markdown) ===
+## 23. Export frozen validated master and candidate cohorts
+
+=== CELL 48 (code) ===
+validated_genomes.to_csv(
+    FINAL_DIR
+    / "Genome_Master_Phase5B_Validated.csv",
+    index=False,
+)
+
+validated_genomes.to_parquet(
+    FINAL_DIR
+    / "Genome_Master_Phase5B_Validated.parquet",
+    index=False,
+)
+
+download_candidates = validated_genomes.loc[
+    validated_genomes[
+        "Candidate_Genome_Download"
+    ]
+].copy()
+
+global_trend_candidates = validated_genomes.loc[
+    validated_genomes[
+        "Candidate_Global_Trend_Cohort"
+    ]
+].copy()
+
+one_health_candidates = validated_genomes.loc[
+    validated_genomes[
+        "Candidate_OneHealth_Cohort"
+    ]
+].copy()
+
+download_candidates.to_csv(
+    FINAL_DIR
+    / "Candidate_Genome_Download_Cohort.csv",
+    index=False,
+)
+
+global_trend_candidates.to_csv(
+    FINAL_DIR
+    / "Candidate_Global_AMR_Trend_Cohort.csv",
+    index=False,
+)
+
+one_health_candidates.to_csv(
+    FINAL_DIR
+    / "Candidate_OneHealth_Cohort.csv",
+    index=False,
+)
+
+print("Validated master:", len(validated_genomes))
+print("Download candidates:", len(download_candidates))
+print("Global trend candidates:", len(global_trend_candidates))
+print("One Health candidates:", len(one_health_candidates))
+
+=== CELL 49 (markdown) ===
+## 24. Export comprehensive statistical-validation workbook
+
+=== CELL 50 (code) ===
+REPORT_XLSX = (
+    PHASE5B_DIR
+    / "Phase5B_Statistical_Validation_Report.xlsx"
+)
+
+with pd.ExcelWriter(
+    REPORT_XLSX,
+    engine="openpyxl",
+) as writer:
+    review_qc.to_excel(
+        writer,
+        sheet_name="Reviewer_QC",
+        index=False,
+    )
+
+    agreement_summary.to_excel(
+        writer,
+        sheet_name="Agreement",
+        index=False,
+    )
+
+    agreement_by_stratum.to_excel(
+        writer,
+        sheet_name="Agreement_By_Stratum",
+        index=False,
+    )
+
+    nlp_performance_overall.to_excel(
+        writer,
+        sheet_name="NLP_Overall",
+        index=False,
+    )
+
+    nlp_by_category.to_excel(
+        writer,
+        sheet_name="NLP_By_Category",
+        index=False,
+    )
+
+    calibration.to_excel(
+        writer,
+        sheet_name="Calibration",
+        index=False,
+    )
+
+    calibration_metrics.to_excel(
+        writer,
+        sheet_name="Calibration_Metrics",
+        index=False,
+    )
+
+    threshold_sensitivity.to_excel(
+        writer,
+        sheet_name="Threshold_Sensitivity",
+        index=False,
+    )
+
+    validation_layer_ablation.to_excel(
+        writer,
+        sheet_name="Validation_Ablation",
+        index=False,
+    )
+
+    error_summary.to_excel(
+        writer,
+        sheet_name="Error_Analysis",
+        index=False,
+    )
+
+    metadata_summary.to_excel(
+        writer,
+        sheet_name="Metadata_Review",
+        index=False,
+    )
+
+    cohort_summary.to_excel(
+        writer,
+        sheet_name="Candidate_Cohorts",
+        index=False,
+    )
+
+    true_ablation_manifest.to_excel(
+        writer,
+        sheet_name="True_Ablation_Plan",
+        index=False,
+    )
+
+print("Statistical validation workbook:")
+print(REPORT_XLSX)
+
+=== CELL 51 (markdown) ===
+## 25. Hash outputs and freeze the Phase 5B release
+
+=== CELL 52 (code) ===
+def sha256_file(path):
+    h = hashlib.sha256()
+
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(
+                1024 * 1024
+            )
+
+            if not block:
+                break
+
+            h.update(block)
+
+    return h.hexdigest()
+
+important_outputs = [
+    FINAL_DIR
+    / "Genome_Master_Phase5B_Validated.csv",
+    FINAL_DIR
+    / "Genome_Master_Phase5B_Validated.parquet",
+    FINAL_DIR
+    / "Candidate_Genome_Download_Cohort.csv",
+    FINAL_DIR
+    / "Candidate_Global_AMR_Trend_Cohort.csv",
+    FINAL_DIR
+    / "Candidate_OneHealth_Cohort.csv",
+    REPORT_XLSX,
+    TABLE_DIR
+    / "05_Adjudicated_Ground_Truth.csv",
+    TABLE_DIR
+    / "06_NLP_Performance_Overall.csv",
+    TABLE_DIR
+    / "07_NLP_Performance_By_Category.csv",
+    TABLE_DIR
+    / "12_Validation_Layer_Ablation.csv",
+]
+
+manifest_rows = []
+
+for path in important_outputs:
+    if not path.exists():
+        continue
+
+    manifest_rows.append({
+        "File": str(path),
+        "Size_Bytes": path.stat().st_size,
+        "SHA256": sha256_file(path),
+    })
+
+freeze_manifest = pd.DataFrame(
+    manifest_rows
+)
+
+freeze_manifest.to_csv(
+    PHASE5B_DIR
+    / "Phase5B_Output_Manifest_SHA256.csv",
+    index=False,
+)
+
+run_log = {
+    "phase": "5B_statistical_validation",
+    "run_utc": (
+        datetime.now(
+            timezone.utc
+        ).isoformat()
+    ),
+    "configuration": CONFIG,
+    "input_review_rows": int(
+        len(reviews)
+    ),
+    "unique_validation_records": int(
+        reviews[
+            "Validation_Record_ID"
+        ].nunique()
+    ),
+    "overlap_records": int(
+        len(overlap_ids)
+    ),
+    "ai_assisted_reviewer_label_detected": bool(
+        ai_assisted_flag
+    ),
+    "nlp_evaluable_records": int(
+        len(nlp_eval)
+    ),
+    "reviewer_disagreements": int(
+        ground_truth[
+            "Final_Decision"
+        ].isna().sum()
+    ),
+    "genome_master_rows": int(
+        len(validated_genomes)
+    ),
+    "output_manifest": str(
+        PHASE5B_DIR
+        / "Phase5B_Output_Manifest_SHA256.csv"
+    ),
+}
+
+with open(
+    PHASE5B_DIR
+    / "Phase5B_Run_Log.json",
+    "w",
+) as handle:
+    json.dump(
+        run_log,
+        handle,
+        indent=2,
+    )
+
+display(freeze_manifest)
+
+print(
+    "PASS: Phase 5B outputs frozen with SHA-256 hashes."
+)
+
+=== CELL 53 (markdown) ===
+## 26. Final interpretation gate before Phase 6
+
+Proceed to Phase 6 genome download only after checking:
+
+- reviewer-workbook QC passes;
+- no unresolved reviewer disagreements remain, or disagreements are explicitly excluded;
+- NLP category-level precision/semantic-validity results are scientifically acceptable;
+- major systematic error classes have been investigated;
+- confidence-score behavior is understood;
+- the validation-layer ablation does not reveal a critical dependency failure;
+- if performance is inadequate, revise Phase 4 and re-run only the affected extraction/integration modules;
+- a true extraction-engine ablation should be executed from the manifest if it is intended for the manuscript.
+
+### Important
+
+The `Candidate_Global_AMR_Trend_Cohort.csv` is **not yet the final global AMR dataset**. It becomes analytically eligible only after:
+
+1. Phase 6 genome download;
+2. Phase 7 genome QC and taxonomic confirmation;
+3. Phase 8 genotyping;
+4. Phase 9 resistome/virulome/plasmidome characterization.
+
+Only then should final global AMR trend analyses be performed.

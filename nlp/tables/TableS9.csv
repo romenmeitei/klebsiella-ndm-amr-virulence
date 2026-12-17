@@ -1,0 +1,29 @@
+Stage,Metric,Value,Source
+Phase5C,Refined candidate evidence rows,6818.0,Phase 5C notebook cell 32
+Phase5C,Rule-retained candidates,4642.0,Phase 5C notebook cell 32
+Phase5C,Rule-rejected candidates,2176.0,Phase 5C notebook cell 32
+Phase5D,v3.1d full ledger automatic,961.0,Phase 5D notebook cell 25
+Phase5D,v3.1d full ledger manual,5857.0,Phase 5D notebook cell 25
+Phase5E,Nested grouped CV ROC-AUC,0.8443,Phase 5E notebook cell 10 (rounded)
+Phase5E,Nested grouped CV average precision,0.9175,Phase 5E notebook cell 10 (rounded)
+Phase5E,Nested grouped CV Brier score,0.13,Phase 5E notebook cell 10 (rounded)
+Phase5E,Development automatic retained,201.0,Phase 5E notebook cell 14
+Phase5E,Development automatic semantic valid,191.0,Phase 5E notebook cell 14
+Phase5E,Development manual review,240.0,Phase 5E notebook cell 14
+Phase5E,AST threshold,0.83,Phase 5E notebook cell 13
+Phase5E,Resistance gene threshold,0.79,Phase 5E notebook cell 13
+Phase5E,v3.2 full ledger automatic,666.0,Phase 5E notebook cell 18
+Phase5E,v3.2 full ledger manual,6152.0,Phase 5E notebook cell 18
+Phase5E,Fresh eligible records,6368.0,Phase 5E notebook cell 19
+Phase5E,Fresh automatic pool,440.0,Phase 5E notebook cell 21
+Phase5E,Fresh manual pool,5928.0,Phase 5E notebook cell 23
+Phase5D,Fresh/held-out automatic reviewed,300.0,Recomputed from validation workbook outcomes
+Phase5D,Automatic evaluable,291.0,Recomputed from validation workbook outcomes
+Phase5D,Raw semantic PPV,0.865979381443299,Recomputed from validation workbook outcomes
+Phase5D,Raw exact PPV,0.7938144329896907,Recomputed from validation workbook outcomes
+Phase5D,Raw correction rate,0.07216494845360824,Recomputed from validation workbook outcomes
+Phase5F,Fresh/held-out automatic reviewed,300.0,Recomputed from validation workbook outcomes
+Phase5F,Automatic evaluable,291.0,Recomputed from validation workbook outcomes
+Phase5F,Raw semantic PPV,0.8247422680412371,Recomputed from validation workbook outcomes
+Phase5F,Raw exact PPV,0.7216494845360825,Recomputed from validation workbook outcomes
+Phase5F,Raw correction rate,0.10309278350515463,Recomputed from validation workbook outcomes

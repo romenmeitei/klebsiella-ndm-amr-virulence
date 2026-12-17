@@ -1,0 +1,3285 @@
+HISTORICAL SOURCE REFERENCE — Phase 05D
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/Phase 5D — Final Held-Out Validation and Phase 4 Freeze.ipynb
+Original staged SHA-256: 4f9091ac9a6013bbb535353bced84b2d543b131d5588c5ddf5e60b79e8696543
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (code) ===
+# ============================================================
+# PHASE 5D
+# FINAL HELD-OUT STATISTICAL VALIDATION
+# ============================================================
+
+%pip install -q \
+    pandas \
+    numpy \
+    scipy \
+    scikit-learn \
+    statsmodels \
+    openpyxl \
+    pyarrow \
+    matplotlib
+
+print("Dependencies installed.")
+
+=== CELL 1 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import json
+import hashlib
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# PROJECT PATHS
+# ============================================================
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE5C1_DIR = (
+    PROJECT_ROOT
+    / "Phase5C1_NLP_Error_Recovery"
+)
+
+PHASE5D_DIR = (
+    PHASE5C1_DIR
+    / "Phase5D_Final_Heldout"
+)
+
+ANALYSIS_DIR = (
+    PHASE5C1_DIR
+    / "Phase5D_PostValidation_Analysis"
+)
+
+TABLE_DIR = ANALYSIS_DIR / "tables"
+FIGURE_DIR = ANALYSIS_DIR / "figures"
+AUDIT_DIR = ANALYSIS_DIR / "audit"
+FREEZE_DIR = ANALYSIS_DIR / "freeze"
+
+for folder in [
+    ANALYSIS_DIR,
+    TABLE_DIR,
+    FIGURE_DIR,
+    AUDIT_DIR,
+    FREEZE_DIR,
+]:
+    folder.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+
+# ============================================================
+# PRE-SPECIFIED VALIDATION GATES
+# ============================================================
+
+CONFIG = {
+
+    # Primary endpoint:
+    # semantic PPV among automatically retained evidence
+    "target_auto_semantic_ppv": 0.95,
+
+    # Conservative uncertainty requirement.
+    # We do not demand CI lower bound >=0.95 because that would
+    # be unnecessarily stringent for n≈300.
+    "minimum_auto_ppv_ci_lower": 0.90,
+
+    # Exact extraction quality
+    "maximum_correction_rate": 0.05,
+
+    # Evaluable proportion of held-out sample
+    "minimum_evaluable_fraction": 0.95,
+
+    # Bootstrap
+    "bootstrap_iterations": 5000,
+    "bootstrap_seed": 20260810,
+
+    # Calibration
+    "calibration_bins": 5,
+}
+
+
+print("Analysis folder:")
+print(ANALYSIS_DIR)
+
+=== CELL 2 (code) ===
+# ============================================================
+# LOCATE COMPLETED PHASE 5D WORKBOOK
+# ============================================================
+
+candidate_workbooks = [
+
+    PHASE5D_DIR
+    / "Phase5D_v31d_Final_Heldout_Validation_Workbook_COMPLETED_PRO.xlsx",
+
+    PHASE5D_DIR
+    / "Phase5D_v31d_Final_Heldout_Validation_Workbook_COMPLETED.xlsx",
+
+    PHASE5D_DIR
+    / "Phase5D_v31d_Final_Heldout_Validation_Workbook.xlsx",
+]
+
+
+COMPLETED_WORKBOOK = None
+
+for path in candidate_workbooks:
+
+    if path.exists():
+
+        COMPLETED_WORKBOOK = path
+        break
+
+
+# Broader fallback search
+if COMPLETED_WORKBOOK is None:
+
+    matches = sorted(
+        PHASE5C1_DIR.rglob(
+            "*Phase5D*v31d*COMPLETED*.xlsx"
+        )
+    )
+
+    if matches:
+        COMPLETED_WORKBOOK = matches[-1]
+
+
+if COMPLETED_WORKBOOK is None:
+
+    raise FileNotFoundError(
+        "Completed Phase 5D workbook not found.\n"
+        "Upload or copy the completed workbook into:\n"
+        f"{PHASE5D_DIR}"
+    )
+
+
+print("Completed workbook:")
+print(COMPLETED_WORKBOOK)
+
+=== CELL 3 (code) ===
+# ============================================================
+# LOAD COMPLETED REVIEW
+# ============================================================
+
+review = pd.read_excel(
+    COMPLETED_WORKBOOK,
+    sheet_name="Review_Queue",
+    dtype="string",
+)
+
+
+print(
+    "Review rows:",
+    f"{len(review):,}"
+)
+
+print(
+    "Columns:",
+    len(review.columns)
+)
+
+
+# ============================================================
+# REQUIRED COLUMNS
+# ============================================================
+
+required_columns = [
+
+    "Validation_Record_ID",
+    "Validation_Stratum",
+    "Phase4_v3_Evidence_ID",
+
+    "PMID",
+    "Evidence_Category",
+    "Candidate_Value",
+
+    "Sentence_Text",
+    "Context_Text",
+
+    "NLP_v31d_Probability",
+
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+
+missing_columns = [
+
+    col
+    for col in required_columns
+    if col not in review.columns
+]
+
+
+if missing_columns:
+
+    raise ValueError(
+        "Missing required columns:\n"
+        + "\n".join(
+            missing_columns
+        )
+    )
+
+
+# ============================================================
+# BASIC ID QC
+# ============================================================
+
+assert (
+    review[
+        "Validation_Record_ID"
+    ]
+    .notna()
+    .all()
+)
+
+assert (
+    review[
+        "Validation_Record_ID"
+    ]
+    .is_unique
+)
+
+
+assert (
+    review[
+        "Phase4_v3_Evidence_ID"
+    ]
+    .notna()
+    .all()
+)
+
+
+print(
+    "\nPASS: workbook structure validated."
+)
+
+=== CELL 4 (code) ===
+# ============================================================
+# STANDARDIZE REVIEWER DECISIONS
+# ============================================================
+
+VALID_DECISIONS = {
+
+    "Accept",
+    "Reject",
+    "Correct",
+    "Insufficient_Evidence",
+    "Not_Applicable",
+}
+
+
+def clean_string(value):
+
+    if pd.isna(value):
+        return pd.NA
+
+    text = str(value).strip()
+
+    if text.casefold() in {
+        "",
+        "nan",
+        "none",
+        "<na>",
+    }:
+        return pd.NA
+
+    return text
+
+
+review[
+    "Reviewer_Decision"
+] = review[
+    "Reviewer_Decision"
+].map(
+    clean_string
+)
+
+
+invalid_decisions = review.loc[
+    ~review[
+        "Reviewer_Decision"
+    ].isin(
+        VALID_DECISIONS
+    )
+]
+
+
+if not invalid_decisions.empty:
+
+    print(
+        "Invalid/missing decisions detected:"
+    )
+
+    display(
+        invalid_decisions[
+            [
+                "Validation_Record_ID",
+                "Reviewer_Decision",
+            ]
+        ]
+    )
+
+    raise ValueError(
+        "All Phase 5D records must have a valid decision."
+    )
+
+
+print("Decision distribution:")
+
+display(
+    review[
+        "Reviewer_Decision"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Reviewer_Decision"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 5 (code) ===
+# ============================================================
+# REVIEW COMPLETION QC
+# ============================================================
+
+qc_rows = []
+
+
+def add_qc(
+    test,
+    passed,
+    observed,
+):
+
+    qc_rows.append({
+        "QC_Test": test,
+        "Status": (
+            "PASS"
+            if passed
+            else "FAIL"
+        ),
+        "Observed": observed,
+    })
+
+
+add_qc(
+    "Expected total records",
+    len(review) == 450,
+    len(review),
+)
+
+
+stratum_counts = (
+    review[
+        "Validation_Stratum"
+    ]
+    .value_counts()
+)
+
+
+add_qc(
+    "Primary auto-retained records",
+    int(
+        stratum_counts.get(
+            "Auto_Retained_Primary",
+            0,
+        )
+    ) == 300,
+    int(
+        stratum_counts.get(
+            "Auto_Retained_Primary",
+            0,
+        )
+    ),
+)
+
+
+add_qc(
+    "Abstention audit records",
+    int(
+        stratum_counts.get(
+            "Manual_Abstention_Audit",
+            0,
+        )
+    ) == 150,
+    int(
+        stratum_counts.get(
+            "Manual_Abstention_Audit",
+            0,
+        )
+    ),
+)
+
+
+add_qc(
+    "No missing reviewer decisions",
+    review[
+        "Reviewer_Decision"
+    ].notna().all(),
+    int(
+        review[
+            "Reviewer_Decision"
+        ].isna().sum()
+    ),
+)
+
+
+add_qc(
+    "Reviewer name complete",
+    review[
+        "Reviewer_Name"
+    ].map(
+        clean_string
+    ).notna().all(),
+    int(
+        review[
+            "Reviewer_Name"
+        ].map(
+            clean_string
+        ).isna().sum()
+    ),
+)
+
+
+add_qc(
+    "Reviewer date complete",
+    review[
+        "Reviewer_Date"
+    ].map(
+        clean_string
+    ).notna().all(),
+    int(
+        review[
+            "Reviewer_Date"
+        ].map(
+            clean_string
+        ).isna().sum()
+    ),
+)
+
+
+add_qc(
+    "Reviewer confidence complete",
+    review[
+        "Reviewer_Confidence"
+    ].map(
+        clean_string
+    ).notna().all(),
+    int(
+        review[
+            "Reviewer_Confidence"
+        ].map(
+            clean_string
+        ).isna().sum()
+    ),
+)
+
+
+correct_rows = review.loc[
+    review[
+        "Reviewer_Decision"
+    ].eq("Correct")
+]
+
+
+correct_values_complete = (
+    correct_rows[
+        "Reviewer_Corrected_Value"
+    ]
+    .map(
+        clean_string
+    )
+    .notna()
+    .all()
+)
+
+
+add_qc(
+    "Correct decisions have corrected values",
+    correct_values_complete,
+    int(
+        correct_rows[
+            "Reviewer_Corrected_Value"
+        ]
+        .map(
+            clean_string
+        )
+        .isna()
+        .sum()
+    ),
+)
+
+
+qc_summary = pd.DataFrame(
+    qc_rows
+)
+
+
+display(qc_summary)
+
+
+qc_summary.to_csv(
+    AUDIT_DIR
+    / "01_Phase5D_Review_QC.csv",
+    index=False,
+)
+
+
+if not qc_summary[
+    "Status"
+].eq(
+    "PASS"
+).all():
+
+    raise AssertionError(
+        "Phase 5D reviewer QC failed."
+    )
+
+
+print(
+    "\nPASS: reviewer completion QC passed."
+)
+
+=== CELL 6 (code) ===
+# ============================================================
+# CONSTRUCT GOLD-STANDARD VALIDITY LABELS
+# ============================================================
+
+review[
+    "Is_Evaluable"
+] = review[
+    "Reviewer_Decision"
+].isin(
+    [
+        "Accept",
+        "Correct",
+        "Reject",
+    ]
+)
+
+
+review[
+    "Semantic_Valid"
+] = review[
+    "Reviewer_Decision"
+].isin(
+    [
+        "Accept",
+        "Correct",
+    ]
+)
+
+
+review[
+    "Exact_Valid"
+] = review[
+    "Reviewer_Decision"
+].eq(
+    "Accept"
+)
+
+
+review[
+    "Needs_Correction"
+] = review[
+    "Reviewer_Decision"
+].eq(
+    "Correct"
+)
+
+
+review[
+    "False_Positive"
+] = review[
+    "Reviewer_Decision"
+].eq(
+    "Reject"
+)
+
+
+review[
+    "Non_Evaluable"
+] = review[
+    "Reviewer_Decision"
+].isin(
+    [
+        "Insufficient_Evidence",
+        "Not_Applicable",
+    ]
+)
+
+
+review[
+    "NLP_v31d_Probability"
+] = pd.to_numeric(
+    review[
+        "NLP_v31d_Probability"
+    ],
+    errors="coerce",
+)
+
+
+assert (
+    review[
+        "NLP_v31d_Probability"
+    ].notna().all()
+)
+
+assert (
+    review[
+        "NLP_v31d_Probability"
+    ].between(
+        0,
+        1,
+        inclusive="both",
+    ).all()
+)
+
+
+print(
+    "Evaluable records:",
+    int(
+        review[
+            "Is_Evaluable"
+        ].sum()
+    )
+)
+
+print(
+    "Non-evaluable records:",
+    int(
+        review[
+            "Non_Evaluable"
+        ].sum()
+    )
+)
+
+=== CELL 7 (code) ===
+# ============================================================
+# STATISTICAL HELPERS
+# ============================================================
+
+from statsmodels.stats.proportion import (
+    proportion_confint,
+)
+
+
+def wilson_interval(
+    successes,
+    total,
+    alpha=0.05,
+):
+
+    if total == 0:
+
+        return (
+            np.nan,
+            np.nan,
+            np.nan,
+        )
+
+    estimate = (
+        successes
+        / total
+    )
+
+    low, high = proportion_confint(
+        successes,
+        total,
+        alpha=alpha,
+        method="wilson",
+    )
+
+    return (
+        float(estimate),
+        float(low),
+        float(high),
+    )
+
+
+def proportion_metric(
+    df,
+    numerator_column,
+):
+
+    evaluable = df.loc[
+        df[
+            "Is_Evaluable"
+        ]
+    ]
+
+    total = len(
+        evaluable
+    )
+
+    success = int(
+        evaluable[
+            numerator_column
+        ].sum()
+    )
+
+    estimate, low, high = (
+        wilson_interval(
+            success,
+            total,
+        )
+    )
+
+    return {
+        "Success_N": success,
+        "Evaluable_N": total,
+        "Estimate": estimate,
+        "CI_Low": low,
+        "CI_High": high,
+    }
+
+=== CELL 8 (code) ===
+# ============================================================
+# PRIMARY HELD-OUT ENDPOINT
+# AUTO-RETAINED NLP EVIDENCE
+# ============================================================
+
+auto_review = review.loc[
+    review[
+        "Validation_Stratum"
+    ].eq(
+        "Auto_Retained_Primary"
+    )
+].copy()
+
+
+auto_evaluable = auto_review.loc[
+    auto_review[
+        "Is_Evaluable"
+    ]
+]
+
+
+# Semantic PPV:
+# Accept + Correct are considered semantically valid
+semantic = proportion_metric(
+    auto_review,
+    "Semantic_Valid",
+)
+
+
+# Exact PPV:
+# only Accept
+exact = proportion_metric(
+    auto_review,
+    "Exact_Valid",
+)
+
+
+# False-positive rate
+false_positive = proportion_metric(
+    auto_review,
+    "False_Positive",
+)
+
+
+# Correction rate
+correction = proportion_metric(
+    auto_review,
+    "Needs_Correction",
+)
+
+
+AUTO_EVALUABLE_FRACTION = (
+    len(auto_evaluable)
+    / len(auto_review)
+)
+
+
+primary_metrics = pd.DataFrame([
+    {
+        "Metric":
+            "Heldout_Semantic_PPV",
+
+        **semantic,
+    },
+
+    {
+        "Metric":
+            "Heldout_Exact_PPV",
+
+        **exact,
+    },
+
+    {
+        "Metric":
+            "Heldout_False_Positive_Rate",
+
+        **false_positive,
+    },
+
+    {
+        "Metric":
+            "Heldout_Correction_Rate",
+
+        **correction,
+    },
+
+    {
+        "Metric":
+            "Evaluable_Fraction",
+
+        "Success_N":
+            len(auto_evaluable),
+
+        "Evaluable_N":
+            len(auto_review),
+
+        "Estimate":
+            AUTO_EVALUABLE_FRACTION,
+
+        "CI_Low":
+            np.nan,
+
+        "CI_High":
+            np.nan,
+    },
+])
+
+
+display(primary_metrics)
+
+
+primary_metrics.to_csv(
+    TABLE_DIR
+    / "01_Primary_Heldout_Performance.csv",
+    index=False,
+)
+
+
+print(
+    "\nPrimary held-out semantic PPV:",
+    f"{semantic['Estimate']:.4f}",
+)
+
+print(
+    "95% CI:",
+    f"{semantic['CI_Low']:.4f}",
+    "–",
+    f"{semantic['CI_High']:.4f}",
+)
+
+=== CELL 9 (code) ===
+# ============================================================
+# ABSTENTION AUDIT
+# ============================================================
+
+manual_review = review.loc[
+    review[
+        "Validation_Stratum"
+    ].eq(
+        "Manual_Abstention_Audit"
+    )
+].copy()
+
+
+manual_semantic = proportion_metric(
+    manual_review,
+    "Semantic_Valid",
+)
+
+
+manual_exact = proportion_metric(
+    manual_review,
+    "Exact_Valid",
+)
+
+
+manual_false = proportion_metric(
+    manual_review,
+    "False_Positive",
+)
+
+
+abstention_metrics = pd.DataFrame([
+    {
+        "Metric":
+            "Abstention_Valid_Evidence_Yield",
+
+        **manual_semantic,
+    },
+
+    {
+        "Metric":
+            "Abstention_Exact_Validity",
+
+        **manual_exact,
+    },
+
+    {
+        "Metric":
+            "Abstention_Invalid_Evidence_Fraction",
+
+        **manual_false,
+    },
+])
+
+
+display(abstention_metrics)
+
+
+abstention_metrics.to_csv(
+    TABLE_DIR
+    / "02_Abstention_Audit_Performance.csv",
+    index=False,
+)
+
+=== CELL 10 (code) ===
+# ============================================================
+# CATEGORY-SPECIFIC VALIDATION
+# ============================================================
+
+category_rows = []
+
+
+for (
+    stratum,
+    category
+), group in review.groupby(
+    [
+        "Validation_Stratum",
+        "Evidence_Category",
+    ],
+    dropna=False,
+):
+
+    evaluable = group.loc[
+        group[
+            "Is_Evaluable"
+        ]
+    ]
+
+    n = len(
+        evaluable
+    )
+
+    semantic_n = int(
+        evaluable[
+            "Semantic_Valid"
+        ].sum()
+    )
+
+    exact_n = int(
+        evaluable[
+            "Exact_Valid"
+        ].sum()
+    )
+
+    reject_n = int(
+        evaluable[
+            "False_Positive"
+        ].sum()
+    )
+
+    correction_n = int(
+        evaluable[
+            "Needs_Correction"
+        ].sum()
+    )
+
+
+    semantic_ppv, sem_low, sem_high = (
+        wilson_interval(
+            semantic_n,
+            n,
+        )
+    )
+
+
+    exact_ppv, exact_low, exact_high = (
+        wilson_interval(
+            exact_n,
+            n,
+        )
+    )
+
+
+    category_rows.append({
+
+        "Validation_Stratum":
+            stratum,
+
+        "Evidence_Category":
+            category,
+
+        "Total_N":
+            len(group),
+
+        "Evaluable_N":
+            n,
+
+        "Semantic_Valid_N":
+            semantic_n,
+
+        "Exact_Accept_N":
+            exact_n,
+
+        "Correct_N":
+            correction_n,
+
+        "Reject_N":
+            reject_n,
+
+        "Semantic_PPV":
+            semantic_ppv,
+
+        "Semantic_CI_Low":
+            sem_low,
+
+        "Semantic_CI_High":
+            sem_high,
+
+        "Exact_PPV":
+            exact_ppv,
+
+        "Exact_CI_Low":
+            exact_low,
+
+        "Exact_CI_High":
+            exact_high,
+    })
+
+
+category_performance = pd.DataFrame(
+    category_rows
+)
+
+
+display(
+    category_performance.sort_values(
+        [
+            "Validation_Stratum",
+            "Semantic_PPV",
+        ],
+        ascending=[
+            True,
+            False,
+        ],
+    )
+)
+
+
+category_performance.to_csv(
+    TABLE_DIR
+    / "03_Category_Specific_Heldout_Performance.csv",
+    index=False,
+)
+
+=== CELL 11 (code) ===
+# ============================================================
+# LOAD FULL v3.1d EVIDENCE LEDGER
+# ============================================================
+
+possible_full_ledgers = [
+
+    (
+        PHASE5C1_DIR
+        / "Phase4_v31d_Final"
+        / "01_Phase4_v31d_All_Evidence.csv"
+    ),
+
+    (
+        PHASE5C1_DIR
+        / "refined_phase4_v31"
+        / "01_Publication_NLP_Evidence_v31_All.csv"
+    ),
+]
+
+
+FULL_LEDGER = None
+
+
+for path in possible_full_ledgers:
+
+    if path.exists():
+
+        FULL_LEDGER = path
+        break
+
+
+if FULL_LEDGER is None:
+
+    matches = sorted(
+        PHASE5C1_DIR.rglob(
+            "*v31d*All*.csv"
+        )
+    )
+
+    if matches:
+        FULL_LEDGER = matches[-1]
+
+
+if FULL_LEDGER is None:
+
+    raise FileNotFoundError(
+        "Could not locate full v3.1d evidence ledger."
+    )
+
+
+full_evidence = pd.read_csv(
+    FULL_LEDGER,
+    low_memory=False,
+)
+
+
+print(
+    "Full evidence ledger:",
+    FULL_LEDGER
+)
+
+print(
+    "Rows:",
+    f"{len(full_evidence):,}"
+)
+
+
+assert len(
+    full_evidence
+) == 6818
+
+=== CELL 12 (code) ===
+# ============================================================
+# INVERSE-PROBABILITY WEIGHTS
+#
+# Corrects estimates for stratified Phase 5D sampling.
+# ============================================================
+
+decision_to_stratum = {
+
+    "Auto_Retain":
+        "Auto_Retained_Primary",
+
+    "Manual_Review":
+        "Manual_Abstention_Audit",
+}
+
+
+full_evidence[
+    "Validation_Stratum"
+] = (
+    full_evidence[
+        "NLP_v31d_Decision"
+    ]
+    .map(
+        decision_to_stratum
+    )
+)
+
+
+# Full population counts per stratum/category
+population_counts = (
+    full_evidence
+    .groupby(
+        [
+            "Validation_Stratum",
+            "Evidence_Category",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Population_N"
+    )
+)
+
+
+# Validation sample counts
+sample_counts = (
+    review
+    .groupby(
+        [
+            "Validation_Stratum",
+            "Evidence_Category",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Sample_N"
+    )
+)
+
+
+sampling_table = (
+    population_counts
+    .merge(
+        sample_counts,
+        on=[
+            "Validation_Stratum",
+            "Evidence_Category",
+        ],
+        how="left",
+        validate="one_to_one",
+    )
+)
+
+
+sampling_table[
+    "Sample_N"
+] = (
+    sampling_table[
+        "Sample_N"
+    ]
+    .fillna(0)
+    .astype(int)
+)
+
+
+sampling_table[
+    "Sampling_Fraction"
+] = (
+    sampling_table[
+        "Sample_N"
+    ]
+    / sampling_table[
+        "Population_N"
+    ]
+)
+
+
+sampling_table[
+    "IPW"
+] = np.where(
+    sampling_table[
+        "Sample_N"
+    ] > 0,
+
+    sampling_table[
+        "Population_N"
+    ]
+    / sampling_table[
+        "Sample_N"
+    ],
+
+    np.nan,
+)
+
+
+display(sampling_table)
+
+
+sampling_table.to_csv(
+    TABLE_DIR
+    / "04_Phase5D_Sampling_Weights.csv",
+    index=False,
+)
+
+
+review = review.merge(
+    sampling_table[
+        [
+            "Validation_Stratum",
+            "Evidence_Category",
+            "IPW",
+        ]
+    ],
+    on=[
+        "Validation_Stratum",
+        "Evidence_Category",
+    ],
+    how="left",
+    validate="many_to_one",
+)
+
+
+assert (
+    review[
+        "IPW"
+    ].notna().all()
+)
+
+
+print(
+    "PASS: sampling weights assigned."
+)
+
+=== CELL 13 (code) ===
+# ============================================================
+# WEIGHTED STRATIFIED ESTIMATES
+# ============================================================
+
+def weighted_binary_mean(
+    df,
+    outcome,
+):
+
+    evaluable = df.loc[
+        df[
+            "Is_Evaluable"
+        ]
+    ].copy()
+
+    if evaluable.empty:
+        return np.nan
+
+    y = (
+        evaluable[
+            outcome
+        ]
+        .astype(float)
+        .to_numpy()
+    )
+
+    w = (
+        evaluable[
+            "IPW"
+        ]
+        .astype(float)
+        .to_numpy()
+    )
+
+    return float(
+        np.average(
+            y,
+            weights=w,
+        )
+    )
+
+
+weighted_rows = []
+
+
+for stratum in [
+    "Auto_Retained_Primary",
+    "Manual_Abstention_Audit",
+]:
+
+    subset = review.loc[
+        review[
+            "Validation_Stratum"
+        ].eq(
+            stratum
+        )
+    ]
+
+
+    weighted_rows.append({
+
+        "Validation_Stratum":
+            stratum,
+
+        "Weighted_Semantic_Validity":
+            weighted_binary_mean(
+                subset,
+                "Semantic_Valid",
+            ),
+
+        "Weighted_Exact_Validity":
+            weighted_binary_mean(
+                subset,
+                "Exact_Valid",
+            ),
+
+        "Weighted_False_Positive_Fraction":
+            weighted_binary_mean(
+                subset,
+                "False_Positive",
+            ),
+
+        "Weighted_Correction_Fraction":
+            weighted_binary_mean(
+                subset,
+                "Needs_Correction",
+            ),
+    })
+
+
+weighted_estimates = pd.DataFrame(
+    weighted_rows
+)
+
+
+display(weighted_estimates)
+
+
+weighted_estimates.to_csv(
+    TABLE_DIR
+    / "05_Weighted_Population_Estimates.csv",
+    index=False,
+)
+
+=== CELL 14 (code) ===
+# ============================================================
+# GROUPED BOOTSTRAP BY PMID
+# ============================================================
+
+from numpy.random import default_rng
+
+
+rng = default_rng(
+    CONFIG[
+        "bootstrap_seed"
+    ]
+)
+
+
+auto_boot = auto_review.loc[
+    auto_review[
+        "Is_Evaluable"
+    ]
+].copy()
+
+
+auto_boot[
+    "_Group"
+] = (
+    auto_boot[
+        "PMID"
+    ]
+    .fillna(
+        auto_boot[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+
+group_ids = (
+    auto_boot[
+        "_Group"
+    ].unique()
+)
+
+
+bootstrap_rows = []
+
+
+for iteration in range(
+    CONFIG[
+        "bootstrap_iterations"
+    ]
+):
+
+    sampled_ids = rng.choice(
+        group_ids,
+        size=len(
+            group_ids
+        ),
+        replace=True,
+    )
+
+
+    pieces = []
+
+
+    for draw_id, group_id in enumerate(
+        sampled_ids
+    ):
+
+        part = auto_boot.loc[
+            auto_boot[
+                "_Group"
+            ].eq(
+                group_id
+            )
+        ].copy()
+
+        part[
+            "_Draw"
+        ] = draw_id
+
+        pieces.append(
+            part
+        )
+
+
+    sample = pd.concat(
+        pieces,
+        ignore_index=True,
+    )
+
+
+    semantic_ppv = float(
+        sample[
+            "Semantic_Valid"
+        ].mean()
+    )
+
+
+    exact_ppv = float(
+        sample[
+            "Exact_Valid"
+        ].mean()
+    )
+
+
+    correction_rate = float(
+        sample[
+            "Needs_Correction"
+        ].mean()
+    )
+
+
+    bootstrap_rows.append({
+
+        "Iteration":
+            iteration,
+
+        "Semantic_PPV":
+            semantic_ppv,
+
+        "Exact_PPV":
+            exact_ppv,
+
+        "Correction_Rate":
+            correction_rate,
+    })
+
+
+bootstrap_results = pd.DataFrame(
+    bootstrap_rows
+)
+
+
+bootstrap_summary = pd.DataFrame([
+    {
+        "Metric":
+            "Semantic_PPV",
+
+        "Point_Estimate":
+            semantic[
+                "Estimate"
+            ],
+
+        "Bootstrap_CI_Low":
+            bootstrap_results[
+                "Semantic_PPV"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_results[
+                "Semantic_PPV"
+            ].quantile(
+                0.975
+            ),
+    },
+
+    {
+        "Metric":
+            "Exact_PPV",
+
+        "Point_Estimate":
+            exact[
+                "Estimate"
+            ],
+
+        "Bootstrap_CI_Low":
+            bootstrap_results[
+                "Exact_PPV"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_results[
+                "Exact_PPV"
+            ].quantile(
+                0.975
+            ),
+    },
+
+    {
+        "Metric":
+            "Correction_Rate",
+
+        "Point_Estimate":
+            correction[
+                "Estimate"
+            ],
+
+        "Bootstrap_CI_Low":
+            bootstrap_results[
+                "Correction_Rate"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_results[
+                "Correction_Rate"
+            ].quantile(
+                0.975
+            ),
+    },
+])
+
+
+display(
+    bootstrap_summary
+)
+
+
+bootstrap_summary.to_csv(
+    TABLE_DIR
+    / "06_Grouped_Bootstrap_Final_Performance.csv",
+    index=False,
+)
+
+
+bootstrap_results.to_csv(
+    AUDIT_DIR
+    / "02_Grouped_Bootstrap_Iterations.csv",
+    index=False,
+)
+
+=== CELL 15 (code) ===
+# ============================================================
+# CALIBRATION AND DISCRIMINATION
+# ============================================================
+
+from sklearn.metrics import (
+    roc_auc_score,
+    brier_score_loss,
+)
+
+
+calibration_df = review.loc[
+    review[
+        "Is_Evaluable"
+    ]
+].copy()
+
+
+y_true = (
+    calibration_df[
+        "Semantic_Valid"
+    ]
+    .astype(int)
+)
+
+
+y_prob = (
+    calibration_df[
+        "NLP_v31d_Probability"
+    ]
+    .astype(float)
+)
+
+
+brier = brier_score_loss(
+    y_true,
+    y_prob,
+)
+
+
+if y_true.nunique() >= 2:
+
+    roc_auc = roc_auc_score(
+        y_true,
+        y_prob,
+    )
+
+else:
+
+    roc_auc = np.nan
+
+
+calibration_metrics = pd.DataFrame([
+    {
+        "Metric":
+            "Heldout_Brier_Score",
+
+        "Value":
+            brier,
+    },
+
+    {
+        "Metric":
+            "Heldout_ROC_AUC",
+
+        "Value":
+            roc_auc,
+    },
+])
+
+
+display(calibration_metrics)
+
+
+calibration_metrics.to_csv(
+    TABLE_DIR
+    / "07_Heldout_Calibration_Metrics.csv",
+    index=False,
+)
+
+=== CELL 16 (code) ===
+# ============================================================
+# RELIABILITY TABLE
+# ============================================================
+
+n_bins = CONFIG[
+    "calibration_bins"
+]
+
+
+calibration_df[
+    "Probability_Bin"
+] = pd.cut(
+    calibration_df[
+        "NLP_v31d_Probability"
+    ],
+    bins=np.linspace(
+        0,
+        1,
+        n_bins + 1,
+    ),
+    include_lowest=True,
+)
+
+
+reliability = (
+    calibration_df
+    .groupby(
+        "Probability_Bin",
+        observed=False,
+    )
+    .agg(
+
+        N=(
+            "Validation_Record_ID",
+            "size",
+        ),
+
+        Mean_Predicted_Probability=(
+            "NLP_v31d_Probability",
+            "mean",
+        ),
+
+        Observed_Semantic_Validity=(
+            "Semantic_Valid",
+            "mean",
+        ),
+    )
+    .reset_index()
+)
+
+
+display(reliability)
+
+
+reliability.to_csv(
+    TABLE_DIR
+    / "08_Probability_Reliability.csv",
+    index=False,
+)
+
+=== CELL 17 (code) ===
+# ============================================================
+# CALIBRATION PLOT
+# ============================================================
+
+import matplotlib.pyplot as plt
+
+
+plot_reliability = reliability.loc[
+    reliability[
+        "N"
+    ] > 0
+]
+
+
+fig, ax = plt.subplots(
+    figsize=(6.5, 6)
+)
+
+
+ax.plot(
+    [
+        0,
+        1,
+    ],
+    [
+        0,
+        1,
+    ],
+    linestyle="--",
+    label="Perfect calibration",
+)
+
+
+ax.plot(
+    plot_reliability[
+        "Mean_Predicted_Probability"
+    ],
+    plot_reliability[
+        "Observed_Semantic_Validity"
+    ],
+    marker="o",
+    label="Observed",
+)
+
+
+ax.set_xlim(
+    0,
+    1,
+)
+
+ax.set_ylim(
+    0,
+    1,
+)
+
+ax.set_xlabel(
+    "Mean predicted probability"
+)
+
+ax.set_ylabel(
+    "Observed semantic validity"
+)
+
+ax.set_title(
+    "Phase 5D held-out calibration"
+)
+
+ax.legend()
+
+
+fig.tight_layout()
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_01_Heldout_Calibration.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_01_Heldout_Calibration.pdf",
+    bbox_inches="tight",
+)
+
+
+plt.show()
+
+=== CELL 18 (code) ===
+
+
+=== CELL 19 (code) ===
+# ============================================================
+# REVIEWER CONFIDENCE ANALYSIS
+# ============================================================
+
+def normalize_reviewer_confidence(
+    value,
+):
+
+    if pd.isna(value):
+        return pd.NA
+
+
+    text = str(value).strip()
+
+
+    mapping = {
+
+        "1":
+            "Low",
+
+        "1.0":
+            "Low",
+
+        "low":
+            "Low",
+
+        "2":
+            "Moderate",
+
+        "2.0":
+            "Moderate",
+
+        "moderate":
+            "Moderate",
+
+        "medium":
+            "Moderate",
+
+        "3":
+            "High",
+
+        "3.0":
+            "High",
+
+        "high":
+            "High",
+    }
+
+
+    return mapping.get(
+        text.casefold(),
+        text,
+    )
+
+
+review[
+    "Reviewer_Confidence_Normalized"
+] = (
+    review[
+        "Reviewer_Confidence"
+    ]
+    .map(
+        normalize_reviewer_confidence
+    )
+)
+
+
+confidence_summary = (
+    review.loc[
+        review[
+            "Is_Evaluable"
+        ]
+    ]
+    .groupby(
+        [
+            "Validation_Stratum",
+            "Reviewer_Confidence_Normalized",
+        ],
+        dropna=False,
+    )
+    .agg(
+
+        N=(
+            "Validation_Record_ID",
+            "size",
+        ),
+
+        Semantic_Validity=(
+            "Semantic_Valid",
+            "mean",
+        ),
+
+        False_Positive_Fraction=(
+            "False_Positive",
+            "mean",
+        ),
+    )
+    .reset_index()
+)
+
+
+display(
+    confidence_summary
+)
+
+
+confidence_summary.to_csv(
+    TABLE_DIR
+    / "09_Reviewer_Confidence_Analysis.csv",
+    index=False,
+)
+
+=== CELL 20 (code) ===
+# ============================================================
+# FALSE-POSITIVE ERROR TAXONOMY
+# ============================================================
+
+def classify_error(
+    note,
+    sentence,
+):
+
+    text = " ".join([
+        str(
+            note
+            if pd.notna(note)
+            else ""
+        ),
+
+        str(
+            sentence
+            if pd.notna(sentence)
+            else ""
+        ),
+    ]).casefold()
+
+
+    if re.search(
+        r"wrong organism|"
+        r"non.?target|"
+        r"p\\.? aeruginosa|"
+        r"e\\.? coli|"
+        r"another species",
+        text,
+    ):
+
+        return "Non_target_organism"
+
+
+    if re.search(
+        r"lexical false positive|"
+        r"not a plasmid|"
+        r"incubation|"
+        r"including|"
+        r"included|"
+        r"increase|"
+        r"colonization is not a plasmid",
+        text,
+    ):
+
+        return "Lexical_false_positive"
+
+
+    if re.search(
+        r"negat|"
+        r"no .*detected|"
+        r"not detected|"
+        r"absence",
+        text,
+    ):
+
+        return "Negation_or_absence"
+
+
+    if re.search(
+        r"background|"
+        r"general statement|"
+        r"generic|"
+        r"not study.?specific",
+        text,
+    ):
+
+        return "Background_or_generic_context"
+
+
+    if re.search(
+        r"no ast|"
+        r"without ast|"
+        r"drug mention|"
+        r"antibiotic mention",
+        text,
+    ):
+
+        return "Drug_mention_without_AST"
+
+
+    if re.search(
+        r"wrong category|"
+        r"category",
+        text,
+    ):
+
+        return "Wrong_evidence_category"
+
+
+    if re.search(
+        r"not support|"
+        r"unsupported|"
+        r"not associated|"
+        r"not linked",
+        text,
+    ):
+
+        return "Unsupported_relation"
+
+
+    return "Other_contextual_error"
+
+
+rejected = review.loc[
+    review[
+        "Reviewer_Decision"
+    ].eq(
+        "Reject"
+    )
+].copy()
+
+
+rejected[
+    "Error_Taxonomy"
+] = rejected.apply(
+    lambda r: classify_error(
+        r[
+            "Reviewer_Notes"
+        ],
+        r[
+            "Sentence_Text"
+        ],
+    ),
+    axis=1,
+)
+
+
+error_summary = (
+    rejected
+    .groupby(
+        [
+            "Validation_Stratum",
+            "Error_Taxonomy",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="N"
+    )
+    .sort_values(
+        "N",
+        ascending=False,
+    )
+)
+
+
+display(error_summary)
+
+
+error_summary.to_csv(
+    TABLE_DIR
+    / "10_False_Positive_Error_Taxonomy.csv",
+    index=False,
+)
+
+
+rejected.to_csv(
+    AUDIT_DIR
+    / "03_All_Heldout_Rejected_Evidence.csv",
+    index=False,
+)
+
+=== CELL 21 (code) ===
+# ============================================================
+# CATEGORY × REVIEWER DECISION
+# ============================================================
+
+decision_matrix = (
+    review
+    .groupby(
+        [
+            "Validation_Stratum",
+            "Evidence_Category",
+            "Reviewer_Decision",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="N"
+    )
+)
+
+
+decision_pivot = (
+    decision_matrix
+    .pivot_table(
+
+        index=[
+            "Validation_Stratum",
+            "Evidence_Category",
+        ],
+
+        columns=
+            "Reviewer_Decision",
+
+        values="N",
+
+        fill_value=0,
+
+        aggfunc="sum",
+    )
+    .reset_index()
+)
+
+
+display(decision_pivot)
+
+
+decision_pivot.to_csv(
+    TABLE_DIR
+    / "11_Category_Decision_Matrix.csv",
+    index=False,
+)
+
+=== CELL 22 (code) ===
+# ============================================================
+# DEVELOPMENT vs HELD-OUT
+# ============================================================
+
+DEVELOPMENT_PPV = 0.984848
+DEVELOPMENT_CAPTURE = 0.200617
+
+DEVELOPMENT_PPV_CI_LOW = 0.950000
+DEVELOPMENT_PPV_CI_HIGH = 1.000000
+
+
+development_vs_heldout = pd.DataFrame([
+
+    {
+        "Dataset":
+            "Phase5C1_Development",
+
+        "Semantic_PPV":
+            DEVELOPMENT_PPV,
+
+        "PPV_CI_Low":
+            DEVELOPMENT_PPV_CI_LOW,
+
+        "PPV_CI_High":
+            DEVELOPMENT_PPV_CI_HIGH,
+
+        "Automatic_Valid_Capture":
+            DEVELOPMENT_CAPTURE,
+    },
+
+    {
+        "Dataset":
+            "Phase5D_Fresh_Heldout",
+
+        "Semantic_PPV":
+            semantic[
+                "Estimate"
+            ],
+
+        "PPV_CI_Low":
+            semantic[
+                "CI_Low"
+            ],
+
+        "PPV_CI_High":
+            semantic[
+                "CI_High"
+            ],
+
+        "Automatic_Valid_Capture":
+            np.nan,
+    },
+])
+
+
+development_vs_heldout[
+    "PPV_Difference_vs_Development"
+] = (
+    development_vs_heldout[
+        "Semantic_PPV"
+    ]
+    - DEVELOPMENT_PPV
+)
+
+
+display(
+    development_vs_heldout
+)
+
+
+development_vs_heldout.to_csv(
+    TABLE_DIR
+    / "12_Development_vs_Heldout.csv",
+    index=False,
+)
+
+=== CELL 23 (code) ===
+# ============================================================
+# HELD-OUT CATEGORY PPV FIGURE
+# ============================================================
+
+auto_category_plot = (
+    category_performance.loc[
+        category_performance[
+            "Validation_Stratum"
+        ].eq(
+            "Auto_Retained_Primary"
+        )
+    ]
+    .sort_values(
+        "Semantic_PPV"
+    )
+)
+
+
+fig, ax = plt.subplots(
+    figsize=(8, 5)
+)
+
+
+y = np.arange(
+    len(
+        auto_category_plot
+    )
+)
+
+
+xerr = np.vstack([
+
+    auto_category_plot[
+        "Semantic_PPV"
+    ]
+    - auto_category_plot[
+        "Semantic_CI_Low"
+    ],
+
+    auto_category_plot[
+        "Semantic_CI_High"
+    ]
+    - auto_category_plot[
+        "Semantic_PPV"
+    ],
+])
+
+
+ax.errorbar(
+
+    auto_category_plot[
+        "Semantic_PPV"
+    ],
+
+    y,
+
+    xerr=xerr,
+
+    fmt="o",
+
+    capsize=4,
+)
+
+
+ax.set_yticks(
+    y
+)
+
+
+ax.set_yticklabels(
+    auto_category_plot[
+        "Evidence_Category"
+    ]
+)
+
+
+ax.axvline(
+    CONFIG[
+        "target_auto_semantic_ppv"
+    ],
+    linestyle="--",
+)
+
+
+ax.set_xlim(
+    0,
+    1.02,
+)
+
+
+ax.set_xlabel(
+    "Held-out semantic PPV"
+)
+
+
+ax.set_title(
+    "Final v3.1d held-out performance"
+)
+
+
+fig.tight_layout()
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_02_Heldout_Category_PPV.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_02_Heldout_Category_PPV.pdf",
+    bbox_inches="tight",
+)
+
+
+plt.show()
+
+=== CELL 24 (code) ===
+# ============================================================
+# AUTO vs ABSTENTION VALIDITY
+# ============================================================
+
+comparison_plot = pd.DataFrame([
+
+    {
+        "Group":
+            "Auto-retained",
+
+        "Semantic_Validity":
+            semantic[
+                "Estimate"
+            ],
+    },
+
+    {
+        "Group":
+            "Abstention audit",
+
+        "Semantic_Validity":
+            manual_semantic[
+                "Estimate"
+            ],
+    },
+])
+
+
+fig, ax = plt.subplots(
+    figsize=(6, 5)
+)
+
+
+ax.bar(
+    comparison_plot[
+        "Group"
+    ],
+    comparison_plot[
+        "Semantic_Validity"
+    ],
+)
+
+
+ax.set_ylim(
+    0,
+    1.05,
+)
+
+
+ax.set_ylabel(
+    "Proportion semantically valid"
+)
+
+
+ax.set_title(
+    "Selective NLP validation outcome"
+)
+
+
+fig.tight_layout()
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_03_Auto_vs_Abstention_Validity.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_03_Auto_vs_Abstention_Validity.pdf",
+    bbox_inches="tight",
+)
+
+
+plt.show()
+
+=== CELL 25 (code) ===
+# ============================================================
+# FINAL PHASE 4 v3.1d FREEZE DECISION
+# ============================================================
+
+AUTO_SEMANTIC_PPV = (
+    semantic[
+        "Estimate"
+    ]
+)
+
+AUTO_PPV_CI_LOW = (
+    semantic[
+        "CI_Low"
+    ]
+)
+
+AUTO_PPV_CI_HIGH = (
+    semantic[
+        "CI_High"
+    ]
+)
+
+AUTO_CORRECTION_RATE = (
+    correction[
+        "Estimate"
+    ]
+)
+
+AUTO_EXACT_PPV = (
+    exact[
+        "Estimate"
+    ]
+)
+
+
+gate_ppv = (
+    AUTO_SEMANTIC_PPV
+    >= CONFIG[
+        "target_auto_semantic_ppv"
+    ]
+)
+
+
+gate_ci = (
+    AUTO_PPV_CI_LOW
+    >= CONFIG[
+        "minimum_auto_ppv_ci_lower"
+    ]
+)
+
+
+gate_correction = (
+    AUTO_CORRECTION_RATE
+    <= CONFIG[
+        "maximum_correction_rate"
+    ]
+)
+
+
+gate_evaluable = (
+    AUTO_EVALUABLE_FRACTION
+    >= CONFIG[
+        "minimum_evaluable_fraction"
+    ]
+)
+
+
+FINAL_FREEZE_PASS = all([
+    gate_ppv,
+    gate_ci,
+    gate_correction,
+    gate_evaluable,
+])
+
+
+freeze_table = pd.DataFrame([
+
+    {
+        "Criterion":
+            "Held-out semantic PPV",
+
+        "Observed":
+            AUTO_SEMANTIC_PPV,
+
+        "Required":
+            f">= {CONFIG['target_auto_semantic_ppv']}",
+
+        "Status":
+            "PASS"
+            if gate_ppv
+            else "FAIL",
+    },
+
+    {
+        "Criterion":
+            "Held-out PPV 95% CI lower bound",
+
+        "Observed":
+            AUTO_PPV_CI_LOW,
+
+        "Required":
+            f">= {CONFIG['minimum_auto_ppv_ci_lower']}",
+
+        "Status":
+            "PASS"
+            if gate_ci
+            else "FAIL",
+    },
+
+    {
+        "Criterion":
+            "Correction rate",
+
+        "Observed":
+            AUTO_CORRECTION_RATE,
+
+        "Required":
+            f"<= {CONFIG['maximum_correction_rate']}",
+
+        "Status":
+            "PASS"
+            if gate_correction
+            else "FAIL",
+    },
+
+    {
+        "Criterion":
+            "Evaluable fraction",
+
+        "Observed":
+            AUTO_EVALUABLE_FRACTION,
+
+        "Required":
+            f">= {CONFIG['minimum_evaluable_fraction']}",
+
+        "Status":
+            "PASS"
+            if gate_evaluable
+            else "FAIL",
+    },
+])
+
+
+display(
+    freeze_table
+)
+
+
+freeze_table.to_csv(
+    FREEZE_DIR
+    / "01_Phase4_v31d_Freeze_Decision.csv",
+    index=False,
+)
+
+
+print(
+    "\n"
+    + "=" * 78
+)
+
+
+print(
+    "FINAL PHASE 5D RESULTS"
+)
+
+
+print(
+    "=" * 78
+)
+
+
+print(
+    "Held-out semantic PPV:",
+    f"{AUTO_SEMANTIC_PPV:.4f}"
+)
+
+
+print(
+    "95% Wilson CI:",
+    f"{AUTO_PPV_CI_LOW:.4f}",
+    "–",
+    f"{AUTO_PPV_CI_HIGH:.4f}",
+)
+
+
+print(
+    "Exact extraction PPV:",
+    f"{AUTO_EXACT_PPV:.4f}"
+)
+
+
+print(
+    "Correction rate:",
+    f"{AUTO_CORRECTION_RATE:.4f}"
+)
+
+
+print(
+    "Evaluable fraction:",
+    f"{AUTO_EVALUABLE_FRACTION:.4f}"
+)
+
+
+print(
+    "\nPHASE 4 v3.1d FREEZE DECISION:",
+    (
+        "PASS"
+        if FINAL_FREEZE_PASS
+        else "FAIL"
+    )
+)
+
+
+print(
+    "=" * 78
+)
+
+=== CELL 26 (code) ===
+# ============================================================
+# FINAL PHASE 5D SUMMARY
+# ============================================================
+
+weighted_auto = (
+    weighted_estimates.loc[
+        weighted_estimates[
+            "Validation_Stratum"
+        ].eq(
+            "Auto_Retained_Primary"
+        )
+    ]
+    .iloc[0]
+)
+
+
+weighted_manual = (
+    weighted_estimates.loc[
+        weighted_estimates[
+            "Validation_Stratum"
+        ].eq(
+            "Manual_Abstention_Audit"
+        )
+    ]
+    .iloc[0]
+)
+
+
+final_summary = pd.DataFrame([
+
+    {
+        "Metric":
+            "Heldout_auto_sample_N",
+        "Value":
+            len(auto_review),
+    },
+
+    {
+        "Metric":
+            "Heldout_abstention_sample_N",
+        "Value":
+            len(manual_review),
+    },
+
+    {
+        "Metric":
+            "Heldout_semantic_PPV",
+        "Value":
+            AUTO_SEMANTIC_PPV,
+    },
+
+    {
+        "Metric":
+            "Heldout_semantic_PPV_CI_low",
+        "Value":
+            AUTO_PPV_CI_LOW,
+    },
+
+    {
+        "Metric":
+            "Heldout_semantic_PPV_CI_high",
+        "Value":
+            AUTO_PPV_CI_HIGH,
+    },
+
+    {
+        "Metric":
+            "Heldout_exact_PPV",
+        "Value":
+            AUTO_EXACT_PPV,
+    },
+
+    {
+        "Metric":
+            "Heldout_correction_rate",
+        "Value":
+            AUTO_CORRECTION_RATE,
+    },
+
+    {
+        "Metric":
+            "Weighted_auto_semantic_validity",
+        "Value":
+            weighted_auto[
+                "Weighted_Semantic_Validity"
+            ],
+    },
+
+    {
+        "Metric":
+            "Abstention_valid_evidence_yield",
+        "Value":
+            manual_semantic[
+                "Estimate"
+            ],
+    },
+
+    {
+        "Metric":
+            "Weighted_abstention_validity",
+        "Value":
+            weighted_manual[
+                "Weighted_Semantic_Validity"
+            ],
+    },
+
+    {
+        "Metric":
+            "Heldout_Brier_score",
+        "Value":
+            brier,
+    },
+
+    {
+        "Metric":
+            "Heldout_ROC_AUC",
+        "Value":
+            roc_auc,
+    },
+
+    {
+        "Metric":
+            "Full_corpus_evidence_rows",
+        "Value":
+            len(full_evidence),
+    },
+
+    {
+        "Metric":
+            "Full_corpus_auto_retained_rows",
+        "Value":
+            int(
+                full_evidence[
+                    "NLP_v31d_Decision"
+                ].eq(
+                    "Auto_Retain"
+                ).sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Full_corpus_manual_review_rows",
+        "Value":
+            int(
+                full_evidence[
+                    "NLP_v31d_Decision"
+                ].eq(
+                    "Manual_Review"
+                ).sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Phase4_v31d_freeze_pass",
+        "Value":
+            FINAL_FREEZE_PASS,
+    },
+])
+
+
+display(
+    final_summary
+)
+
+
+final_summary.to_csv(
+    ANALYSIS_DIR
+    / "Phase5D_Final_Summary_Metrics.csv",
+    index=False,
+)
+
+=== CELL 27 (code) ===
+# ============================================================
+# EXPORT FINAL HELD-OUT GOLD STANDARD
+# ============================================================
+
+gold_columns = [
+
+    "Validation_Record_ID",
+    "Validation_Stratum",
+    "Phase4_v3_Evidence_ID",
+
+    "PMID",
+    "PMCID",
+
+    "Evidence_Category",
+    "Candidate_Value",
+
+    "Sentence_Text",
+    "Context_Text",
+
+    "NLP_v31d_Probability",
+
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+
+    "Semantic_Valid",
+    "Exact_Valid",
+    "Needs_Correction",
+    "False_Positive",
+
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+
+for column in gold_columns:
+
+    if column not in review.columns:
+        review[column] = pd.NA
+
+
+gold_standard = review[
+    gold_columns
+].copy()
+
+
+gold_standard.to_csv(
+    FREEZE_DIR
+    / "02_Phase5D_Final_Heldout_Gold_Standard.csv",
+    index=False,
+)
+
+
+gold_standard.to_parquet(
+    FREEZE_DIR
+    / "02_Phase5D_Final_Heldout_Gold_Standard.parquet",
+    index=False,
+)
+
+
+print(
+    "PASS: held-out gold standard exported."
+)
+
+=== CELL 28 (code) ===
+# ============================================================
+# TEXT REPORT FOR METHODS / RESULTS
+# ============================================================
+
+report_text = f"""
+PHASE 5D FINAL HELD-OUT VALIDATION REPORT
+=========================================
+
+Validation design
+-----------------
+Primary auto-retained held-out records: {len(auto_review)}
+Abstention-audit records: {len(manual_review)}
+Total validation records: {len(review)}
+
+Primary automatic NLP performance
+---------------------------------
+Semantic PPV: {AUTO_SEMANTIC_PPV:.4f}
+95% Wilson CI: {AUTO_PPV_CI_LOW:.4f}–{AUTO_PPV_CI_HIGH:.4f}
+
+Exact extraction PPV: {AUTO_EXACT_PPV:.4f}
+Correction rate: {AUTO_CORRECTION_RATE:.4f}
+Evaluable fraction: {AUTO_EVALUABLE_FRACTION:.4f}
+
+Sampling-weighted automatic semantic validity:
+{weighted_auto["Weighted_Semantic_Validity"]:.4f}
+
+Abstention audit
+----------------
+Observed valid-evidence yield:
+{manual_semantic["Estimate"]:.4f}
+
+Sampling-weighted abstention validity:
+{weighted_manual["Weighted_Semantic_Validity"]:.4f}
+
+Calibration
+-----------
+Brier score: {brier:.4f}
+ROC-AUC: {
+    f"{roc_auc:.4f}"
+    if pd.notna(roc_auc)
+    else "undefined"
+}
+
+Development comparison
+----------------------
+Development auto PPV: 0.9848
+Development grouped-bootstrap 95% CI: 0.9500–1.0000
+
+Final Phase 4 v3.1d freeze decision
+----------------------------------
+{"PASS" if FINAL_FREEZE_PASS else "FAIL"}
+
+Important interpretation
+------------------------
+The held-out PPV evaluates the correctness of automatically retained
+publication-derived evidence. It does not estimate corpus-level NLP
+extraction recall because the held-out design samples candidate
+extractions rather than independently annotating all possible entities
+in publication sentences.
+"""
+
+
+print(report_text)
+
+
+with open(
+    ANALYSIS_DIR
+    / "Phase5D_Final_Statistical_Report.txt",
+    "w",
+    encoding="utf-8",
+) as handle:
+
+    handle.write(
+        report_text
+    )
+
+=== CELL 29 (code) ===
+# ============================================================
+# REPRODUCIBILITY / FREEZE MANIFEST
+# ============================================================
+
+def sha256_file(path):
+
+    h = hashlib.sha256()
+
+    with open(
+        path,
+        "rb",
+    ) as handle:
+
+        while True:
+
+            chunk = handle.read(
+                1024 * 1024
+            )
+
+            if not chunk:
+                break
+
+            h.update(
+                chunk
+            )
+
+    return h.hexdigest()
+
+
+output_files = [
+
+    TABLE_DIR
+    / "01_Primary_Heldout_Performance.csv",
+
+    TABLE_DIR
+    / "02_Abstention_Audit_Performance.csv",
+
+    TABLE_DIR
+    / "03_Category_Specific_Heldout_Performance.csv",
+
+    TABLE_DIR
+    / "04_Phase5D_Sampling_Weights.csv",
+
+    TABLE_DIR
+    / "05_Weighted_Population_Estimates.csv",
+
+    TABLE_DIR
+    / "06_Grouped_Bootstrap_Final_Performance.csv",
+
+    TABLE_DIR
+    / "07_Heldout_Calibration_Metrics.csv",
+
+    TABLE_DIR
+    / "08_Probability_Reliability.csv",
+
+    TABLE_DIR
+    / "09_Reviewer_Confidence_Analysis.csv",
+
+    TABLE_DIR
+    / "10_False_Positive_Error_Taxonomy.csv",
+
+    TABLE_DIR
+    / "11_Category_Decision_Matrix.csv",
+
+    TABLE_DIR
+    / "12_Development_vs_Heldout.csv",
+
+    FREEZE_DIR
+    / "01_Phase4_v31d_Freeze_Decision.csv",
+
+    FREEZE_DIR
+    / "02_Phase5D_Final_Heldout_Gold_Standard.csv",
+
+    ANALYSIS_DIR
+    / "Phase5D_Final_Summary_Metrics.csv",
+
+    ANALYSIS_DIR
+    / "Phase5D_Final_Statistical_Report.txt",
+]
+
+
+manifest_rows = []
+
+
+for path in output_files:
+
+    if not path.exists():
+        continue
+
+    manifest_rows.append({
+
+        "File":
+            str(path),
+
+        "Size_Bytes":
+            path.stat().st_size,
+
+        "SHA256":
+            sha256_file(
+                path
+            ),
+    })
+
+
+manifest = pd.DataFrame(
+    manifest_rows
+)
+
+
+manifest.to_csv(
+    FREEZE_DIR
+    / "Phase5D_Output_Manifest_SHA256.csv",
+    index=False,
+)
+
+
+display(manifest)
+
+=== CELL 30 (code) ===
+# ============================================================
+# FINAL RUN LOG
+# ============================================================
+
+run_log = {
+
+    "phase":
+        "Phase5D_Final_Heldout_Validation",
+
+    "run_utc":
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "completed_workbook":
+        str(
+            COMPLETED_WORKBOOK
+        ),
+
+    "configuration":
+        CONFIG,
+
+    "review_rows":
+        int(
+            len(review)
+        ),
+
+    "auto_validation_rows":
+        int(
+            len(auto_review)
+        ),
+
+    "abstention_audit_rows":
+        int(
+            len(manual_review)
+        ),
+
+    "heldout_semantic_ppv":
+        float(
+            AUTO_SEMANTIC_PPV
+        ),
+
+    "heldout_ppv_ci_low":
+        float(
+            AUTO_PPV_CI_LOW
+        ),
+
+    "heldout_ppv_ci_high":
+        float(
+            AUTO_PPV_CI_HIGH
+        ),
+
+    "heldout_exact_ppv":
+        float(
+            AUTO_EXACT_PPV
+        ),
+
+    "heldout_correction_rate":
+        float(
+            AUTO_CORRECTION_RATE
+        ),
+
+    "brier_score":
+        float(
+            brier
+        ),
+
+    "roc_auc":
+        (
+            float(
+                roc_auc
+            )
+            if pd.notna(
+                roc_auc
+            )
+            else None
+        ),
+
+    "phase4_v31d_freeze_pass":
+        bool(
+            FINAL_FREEZE_PASS
+        ),
+}
+
+
+with open(
+    FREEZE_DIR
+    / "Phase5D_Run_Log.json",
+    "w",
+    encoding="utf-8",
+) as handle:
+
+    json.dump(
+        run_log,
+        handle,
+        indent=2,
+    )
+
+
+print(
+    "\n"
+    + "=" * 78
+)
+
+print(
+    "PASS: PHASE 5D STATISTICAL ANALYSIS COMPLETED"
+)
+
+print(
+    "=" * 78
+)
+
+print(
+    "Output folder:"
+)
+
+print(
+    ANALYSIS_DIR
+)
+
+print(
+    "\nPhase 4 v3.1d freeze decision:",
+    (
+        "PASS"
+        if FINAL_FREEZE_PASS
+        else "FAIL"
+    )
+)
+
+print(
+    "=" * 78
+)

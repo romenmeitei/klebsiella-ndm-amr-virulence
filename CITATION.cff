@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "Please cite this reporting resource and the associated manuscript when bibliographic details are available. See LICENSE_STATUS.md for file-specific licensing."
 title: "Reporting data and code for: NDM Expansion and AMR–Virulence Convergence in Klebsiella: Insights and Caveats from 124,063 Genomes"
 type: dataset
-version: "1.0.0"
+version: "1.1.0"
 authors:
   - family-names: "Lourembam"
     given-names: "Romen Meitei"
@@ -13,4 +13,4 @@ authors:
   - family-names: "Devi"
     given-names: "Sarangthem Indira"
 repository-code: "https://github.com/romenmeitei/klebsiella-ndm-amr-virulence"
-abstract: "Reporting-level reproducibility resource for 124,063 included Klebsiella assemblies: aggregate analytical inputs, accession inclusion manifest, frozen manuscript reporting assets, and reproducible table and revised figure workflows. Not a complete genome-level analytical pipeline. Mixed licenses: MIT for eligible original code and CC BY 4.0 for eligible original research data and figures, subject to the file-specific scope in LICENSE_STATUS.md."
+abstract: "Reporting-level reproducibility resource for 124,063 included Klebsiella assemblies: aggregate analytical inputs, accession inclusion manifest, frozen manuscript reporting assets, and reproducible table and revised figure workflows. Includes NLP validation reporting, metadata restoration and selected historical source references. Not a complete genome-level analytical pipeline. Mixed licenses: MIT for eligible original code and CC BY 4.0 for eligible original research data and figures, subject to the file-specific scope in LICENSE_STATUS.md."

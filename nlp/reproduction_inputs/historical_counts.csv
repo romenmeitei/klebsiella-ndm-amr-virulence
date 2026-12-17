@@ -1,0 +1,34 @@
+Stage,Metric,Value,Source
+Phase1,Initial assembly records,165485,Phase 1 notebook cell 11 (retrieval output)
+Phase2A,Acquisition eligible assemblies,124081,Phase 4 archived notebook input count
+Phase4,Unique BioProjects,4286,Phase 4 notebook cell 26
+Phase4,BioProjects linked to publications,641,Phase 4 notebook cell 26
+Phase4,Unique PMIDs,556,Phase 4 notebook cell 26
+Phase4,PubMed records,556,Phase 4 notebook cell 26
+Phase4,Records with abstracts,534,Phase 4 notebook cells 18 and 26
+Phase4,Unique PMCIDs,406,Phase 4 notebook cell 26
+Phase4,PMC full-text available (retrieval indicator),368,Phase 4 notebook cell 26
+Phase4,Publication sentences,5484,Phase 4 notebook cells 18 and 26
+Phase4,NLP evidence rows,6569,Phase 4 notebook cell 26
+Phase4,High-confidence NLP rows,17,Phase 4 notebook cell 26
+Phase4,Manual-review rows,6552,Phase 4 notebook cell 26
+Phase4,Genomes linked to publications,71045,Phase 4 notebook cell 26
+Phase5C,Refined candidate evidence rows,6818,Phase 5C notebook cell 32
+Phase5C,Rule-retained candidates,4642,Phase 5C notebook cell 32
+Phase5C,Rule-rejected candidates,2176,Phase 5C notebook cell 32
+Phase5D,v3.1d full ledger automatic,961,Phase 5D notebook cell 25
+Phase5D,v3.1d full ledger manual,5857,Phase 5D notebook cell 25
+Phase5E,Nested grouped CV ROC-AUC,0.8443,Phase 5E notebook cell 10 (rounded)
+Phase5E,Nested grouped CV average precision,0.9175,Phase 5E notebook cell 10 (rounded)
+Phase5E,Nested grouped CV Brier score,0.13,Phase 5E notebook cell 10 (rounded)
+Phase5E,Development automatic retained,201,Phase 5E notebook cell 14
+Phase5E,Development automatic semantic valid,191,Phase 5E notebook cell 14
+Phase5E,Development manual review,240,Phase 5E notebook cell 14
+Phase5E,AST threshold,0.83,Phase 5E notebook cell 13
+Phase5E,Resistance gene threshold,0.79,Phase 5E notebook cell 13
+Phase5E,v3.2 full ledger automatic,666,Phase 5E notebook cell 18
+Phase5E,v3.2 full ledger manual,6152,Phase 5E notebook cell 18
+Phase5E,Fresh eligible records,6368,Phase 5E notebook cell 19
+Phase5E,Fresh automatic pool,440,Phase 5E notebook cell 21
+Phase5E,Fresh manual pool,5928,Phase 5E notebook cell 23
+Phase9,Included assemblies,124063,R1H Table 1

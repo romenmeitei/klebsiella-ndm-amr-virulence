@@ -1,0 +1,23 @@
+{
+  "status": "PASS",
+  "automatic_evaluable": 291,
+  "all_evaluable": 437,
+  "group_count": 172,
+  "weighted_semantic_ppv": 0.8246927864011327,
+  "weighted_semantic_ci": [
+    0.7686335850797675,
+    0.8788014125429647
+  ],
+  "weighted_correction_rate": 0.10292871280375591,
+  "weighted_exact_ppv": 0.7217640735973769,
+  "roc_auc": 0.759866287481914,
+  "average_precision": 0.8328872697440303,
+  "brier": 0.17032613184440706,
+  "gates_passed": 1,
+  "reviewed_semantic_entries": 635,
+  "scope": "Outcome arithmetic, grouped bootstrap, score-based discrimination and calibration; historical counts and source-stratum sizes are frozen. No model retraining, original ledger replay or independent human review.",
+  "python": "3.12.7",
+  "numpy": "2.3.5",
+  "pandas": "2.2.3",
+  "matplotlib": "3.10.8"
+}

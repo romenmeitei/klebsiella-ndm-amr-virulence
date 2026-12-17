@@ -1,0 +1,894 @@
+# ============================================================
+# GLOBAL AMR
+# PHASE 5G-R1B — METADATA SEMANTIC QUALITY ASSESSMENT
+# VERSION: 1.0
+#
+# Candidate metadata only; not a final analytical release.
+# ============================================================
+
+from pathlib import Path
+from datetime import date, datetime, timezone
+import pandas as pd
+import hashlib
+import json
+import re
+import sys
+import pycountry
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+R1 = ROOT / "Phase5G_R1_Corrected_Metadata"
+
+SOURCE = R1 / "R1A"
+OUT = R1 / "R1B"
+
+EXPECTED_N = 124081
+RETRIEVAL_DATE = date(2026, 7, 27)
+
+assert SOURCE.is_dir()
+assert not OUT.exists(), f"Output already exists: {OUT}"
+
+print("=== PHASE 5G-R1B START ===")
+
+print("Python:", sys.version.split()[0])
+print("pandas:", pd.__version__)
+print("pycountry:", pycountry.__version__)
+
+# ============================================================
+# 2. VERIFY R1A FILE INTEGRITY
+# ============================================================
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+            h.update(block)
+
+    return h.hexdigest()
+
+
+manifest = pd.read_csv(
+    SOURCE / "07_R1A_SHA256_Manifest.csv",
+    dtype=str
+)
+
+for row in manifest.itertuples(index=False):
+
+    path = SOURCE / row.File
+
+    assert path.is_file(), f"Missing: {path}"
+
+    assert path.stat().st_size == int(row.Size_Bytes), (
+        f"Size mismatch: {path}"
+    )
+
+    assert sha256(path) == row.SHA256, (
+        f"SHA256 mismatch: {path}"
+    )
+
+print("R1A checksum verification:", len(manifest), "PASS")
+
+df = pd.read_parquet(
+    SOURCE /
+    "01_R1A_Repository_Metadata_Candidate.parquet"
+)
+
+assert len(df) == EXPECTED_N
+assert df["Genome_ID"].notna().all()
+assert df["Genome_ID"].is_unique
+assert df["Assembly_Accession"].notna().all()
+assert df["Assembly_Accession"].is_unique
+
+original_ids = set(df["Assembly_Accession"])
+
+print("Input assemblies:", len(df))
+
+# ============================================================
+# 3. COUNTRY NORMALIZATION
+# ============================================================
+
+# Exact name, official name, common name or country code.
+# No fuzzy matching.
+
+country_lookup = {}
+
+for country in pycountry.countries:
+
+    for attr in [
+        "name",
+        "official_name",
+        "common_name",
+        "alpha_2",
+        "alpha_3"
+    ]:
+
+        value = getattr(country, attr, None)
+
+        if value:
+
+            country_lookup[
+                value.strip().casefold()
+            ] = country.alpha_3
+
+
+# Explicit terminology equivalences.
+# Preserve original repository values separately.
+
+ALIASES = {
+
+    "uk": "GBR",
+    "usa": "USA",
+    "south korea": "KOR",
+    "north korea": "PRK",
+    "russia": "RUS",
+    "tanzania": "TZA",
+    "vietnam": "VNM",
+    "iran": "IRN",
+    "bolivia": "BOL",
+    "venezuela": "VEN",
+    "laos": "LAO",
+    "syria": "SYR",
+    "turkey": "TUR",
+    "czech republic": "CZE",
+    "taiwan": "TWN",
+    "brunei": "BRN",
+    "moldova": "MDA"
+}
+
+
+def normalize_country(value):
+
+    if pd.isna(value):
+
+        return None, None, "Missing"
+
+    key = str(value).strip().casefold()
+
+    code = ALIASES.get(
+        key,
+        country_lookup.get(key)
+    )
+
+    if code is None:
+
+        return None, None, "Unmapped_requires_review"
+
+    country = pycountry.countries.get(
+        alpha_3=code
+    )
+
+    if country is None:
+
+        return None, None, "Unmapped_requires_review"
+
+    return country.name, country.alpha_3, "Mapped"
+
+
+country_results = pd.DataFrame(
+
+    df["Country_R1A"]
+    .map(normalize_country)
+    .tolist(),
+
+    columns=[
+        "Country_R1B",
+        "Country_ISO3_R1B",
+        "Country_Mapping_Status"
+    ],
+
+    index=df.index
+
+)
+
+df = pd.concat(
+    [df, country_results],
+    axis=1
+)
+
+print("\n=== COUNTRY NORMALIZATION ===")
+
+print(
+    df["Country_Mapping_Status"]
+    .value_counts(dropna=False)
+    .to_string()
+)
+
+country_unmapped = df.loc[
+
+    df["Country_Mapping_Status"].eq(
+        "Unmapped_requires_review"
+    ),
+
+    [
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+        "Geographic_Location_Raw",
+        "Country_R1A"
+    ]
+
+].copy()
+
+print("\nUnmapped country values:")
+
+print(
+    country_unmapped["Country_R1A"]
+    .value_counts(dropna=False)
+    .to_string()
+)
+
+# ============================================================
+# 4. ADDITIONAL DATE VALIDITY CHECK
+# ============================================================
+
+# Check explicit date endpoints against retrieval date.
+# Year-only 2026 remains a candidate.
+# A partial year extending beyond retrieval is not
+# automatically interpreted as an invalid collection date.
+
+def endpoint_earliest(value):
+
+    value = str(value).strip()
+
+    if re.fullmatch(r"\d{4}", value):
+
+        return date(int(value), 1, 1)
+
+    if re.fullmatch(r"\d{4}-\d{2}", value):
+
+        return date.fromisoformat(value + "-01")
+
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+
+        return date.fromisoformat(value)
+
+    return datetime.fromisoformat(
+        value.replace("Z", "+00:00")
+    ).date()
+
+
+def future_endpoint(value):
+
+    if pd.isna(value):
+        return False
+
+    s = str(value).strip()
+
+    if "/" in s:
+
+        endpoints = s.split("/")
+
+    elif re.fullmatch(
+        r"\d{4}\s*[-–]\s*\d{4}", s
+    ):
+
+        endpoints = re.split(r"[-–]", s)
+
+    else:
+
+        endpoints = [s]
+
+    try:
+
+        return any(
+
+            endpoint_earliest(x) > RETRIEVAL_DATE
+
+            for x in endpoints
+
+        )
+
+    except (ValueError, OverflowError):
+
+        return False
+
+
+df["Future_Date_Endpoint_Flag"] = (
+
+    df["Collection_Date_R1A"]
+    .map(future_endpoint)
+
+)
+
+df["Collection_Year_R1B"] = (
+
+    df["Collection_Year_R1A"]
+    .astype("Int64")
+    .mask(df["Future_Date_Endpoint_Flag"])
+
+)
+
+print("\n=== ADDITIONAL DATE VALIDATION ===")
+
+print(
+    "Date records with future endpoint:",
+    int(df["Future_Date_Endpoint_Flag"].sum())
+)
+
+print(
+    "R1A available years:",
+    df["Collection_Year_R1A"].notna().sum()
+)
+
+print(
+    "R1B candidate years:",
+    df["Collection_Year_R1B"].notna().sum()
+)
+
+print(
+    "Historical single-year review records:",
+    int(df["Historical_Date_Review"].sum())
+)
+
+# ============================================================
+# 5. HOST AND ISOLATION SOURCE QUALITY FLAGS
+# ============================================================
+
+# These patterns identify likely non-biological values.
+# Flag only: do not automatically delete metadata.
+
+def identifier_like(value):
+
+    if pd.isna(value):
+
+        return False
+
+    s = str(value).strip()
+
+    patterns = [
+
+        # Repository accession identifiers
+        r"(?i)(?:SAMN|SAMEA|SAMD|SRR|ERR|DRR|"
+        r"PRJNA|PRJEB|PRJDB)\d+",
+
+        r"(?i)GC[AF]_\d+(?:\.\d+)?",
+
+        # Numeric-only values
+        r"\d+(?:\.\d+)?",
+
+        # Short alphanumeric identifier candidates
+        r"(?i)[A-Z]{1,5}[-_]?\d{2,}",
+
+        # Organism name followed by isolate-like ID
+        r"(?i)Klebsiella[_ ]pneumoniae[_ ].*\d+"
+
+    ]
+
+    return any(
+
+        re.fullmatch(pattern, s)
+
+        for pattern in patterns
+
+    )
+
+
+df["Host_Identifier_Like"] = (
+
+    df["Host_R1A"]
+    .map(identifier_like)
+
+)
+
+df["Source_Identifier_Like"] = (
+
+    df["Isolation_Source_R1A"]
+    .map(identifier_like)
+
+)
+
+df["Host_Category_Existing_R1B"] = (
+
+    df["Host_Category"]
+    .astype("string")
+    .str.strip()
+
+)
+
+df["Host_Classified_Existing_R1B"] = (
+
+    df["Host_Category_Existing_R1B"]
+    .isin(["Human", "Animal", "Plant"])
+
+)
+
+df["Host_Category_Without_Raw_Host"] = (
+
+    df["Host_Classified_Existing_R1B"]
+
+    & df["Host_R1A"].isna()
+
+)
+
+print("\n=== HOST AND SOURCE QUALITY FLAGS ===")
+
+print(
+    "Host identifier-like candidates:",
+    int(df["Host_Identifier_Like"].sum())
+)
+
+print(
+    "Isolation-source identifier-like candidates:",
+    int(df["Source_Identifier_Like"].sum())
+)
+
+print(
+    "Classified host without recorded raw host:",
+    int(
+        df["Host_Category_Without_Raw_Host"].sum()
+    )
+)
+
+# ============================================================
+# 6. DISTINCT-VALUE REVIEW INVENTORIES
+# ============================================================
+
+# Review each distinct terminology value rather than
+# manually inspecting 124,081 individual records.
+
+def value_inventory(field, flag):
+
+    return (
+
+        df.loc[
+            df[field].notna(),
+            [field, flag]
+        ]
+
+        .groupby(
+            [field, flag],
+            dropna=False
+        )
+
+        .size()
+
+        .rename("Genome_N")
+
+        .reset_index()
+
+        .sort_values(
+            "Genome_N",
+            ascending=False
+        )
+
+    )
+
+
+host_inventory = value_inventory(
+
+    "Host_R1A",
+    "Host_Identifier_Like"
+
+)
+
+source_inventory = value_inventory(
+
+    "Isolation_Source_R1A",
+    "Source_Identifier_Like"
+
+)
+
+print("\nDistinct host values:", len(host_inventory))
+
+print(
+    host_inventory.head(25)
+    .to_string(index=False)
+)
+
+print(
+    "\nDistinct isolation-source values:",
+    len(source_inventory)
+)
+
+print(
+    source_inventory.head(25)
+    .to_string(index=False)
+)
+
+print("\nFlagged host values:")
+
+print(
+
+    host_inventory.loc[
+        host_inventory["Host_Identifier_Like"]
+    ].head(25).to_string(index=False)
+
+)
+
+print("\nFlagged isolation-source values:")
+
+print(
+
+    source_inventory.loc[
+        source_inventory["Source_Identifier_Like"]
+    ].head(25).to_string(index=False)
+
+)
+
+# ============================================================
+# 7. ONE HEALTH CONSISTENCY PROFILE
+# ============================================================
+
+df["One_Health_Sector_R1B"] = (
+
+    df["One_Health_Sector_R1A"]
+
+)
+
+sector_host = pd.crosstab(
+
+    df["One_Health_Sector_R1B"]
+    .astype("string")
+    .fillna("Missing"),
+
+    df["Host_Category_Existing_R1B"]
+    .fillna("Missing")
+
+)
+
+print("\n=== ONE HEALTH / HOST CROSS-TABULATION ===")
+
+print(sector_host.to_string())
+
+# Flags for review, not automatic contradictions.
+
+human_sector = (
+
+    df["One_Health_Sector_R1B"]
+    .astype("string")
+    .str.startswith("Human-")
+    .fillna(False)
+
+)
+
+animal_sector = (
+
+    df["One_Health_Sector_R1B"]
+    .eq("Animal")
+    .fillna(False)
+
+)
+
+df["Sector_Host_Review_Flag"] = (
+
+    (
+
+        human_sector
+
+        & df["Host_Category_Existing_R1B"]
+        .isin(["Animal", "Plant"])
+
+    )
+
+    |
+
+    (
+
+        animal_sector
+
+        & df["Host_Category_Existing_R1B"]
+        .isin(["Human", "Plant"])
+
+    )
+
+)
+
+print(
+    "\nSector-host review candidates:",
+    int(df["Sector_Host_Review_Flag"].sum())
+)
+
+# ============================================================
+# 8. CONSOLIDATED SEMANTIC REVIEW QUEUE
+# ============================================================
+
+review_flags = [
+
+    "Host_Identifier_Like",
+    "Source_Identifier_Like",
+    "Host_Category_Without_Raw_Host",
+    "Sector_Host_Review_Flag",
+    "Future_Date_Endpoint_Flag",
+    "Historical_Date_Review"
+
+]
+
+needs_review = (
+
+    df[review_flags].any(axis=1)
+
+    |
+
+    df["Country_Mapping_Status"].eq(
+        "Unmapped_requires_review"
+    )
+
+)
+
+review = df.loc[
+
+    needs_review,
+
+    [
+
+        "Genome_ID",
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+        "Country_R1A",
+        "Country_Mapping_Status",
+        "Host_R1A",
+        "Host_Category",
+        "Isolation_Source_R1A",
+        "One_Health_Sector_R1B",
+        "Collection_Date_R1A"
+
+    ] + review_flags
+
+].copy()
+
+print("\n=== CONSOLIDATED REVIEW QUEUE ===")
+
+print("Unique assemblies requiring review:", len(review))
+
+for flag in review_flags:
+
+    print(flag, int(df[flag].sum()))
+
+# ============================================================
+# 9. PROVISIONAL COVERAGE
+# ============================================================
+
+# These are recorded/candidate metadata counts.
+# They are not certified biological classifications.
+
+coverage = {
+
+    "Country_mapped":
+        df["Country_R1B"].notna(),
+
+    "Collection_year_candidate":
+        df["Collection_Year_R1B"].notna(),
+
+    "Host_recorded":
+        df["Host_R1A"].notna(),
+
+    "Host_recorded_without_identifier_flag":
+        df["Host_R1A"].notna()
+        & ~df["Host_Identifier_Like"],
+
+    "Host_existing_classification":
+        df["Host_Classified_Existing_R1B"],
+
+    "Source_recorded":
+        df["Isolation_Source_R1A"].notna(),
+
+    "Source_recorded_without_identifier_flag":
+        df["Isolation_Source_R1A"].notna()
+        & ~df["Source_Identifier_Like"],
+
+    "One_Health_sector_recorded":
+        df["One_Health_Sector_R1B"].notna(),
+
+    "Country_and_year_candidate":
+
+        df["Country_R1B"].notna()
+
+        & df["Collection_Year_R1B"].notna()
+
+}
+
+summary = pd.DataFrame([
+
+    {
+
+        "Field": field,
+
+        "Genome_N": int(mask.sum()),
+
+        "Percent": round(
+            100 * mask.mean(), 4
+        )
+
+    }
+
+    for field, mask in coverage.items()
+
+])
+
+print("\n=== R1B PROVISIONAL COVERAGE ===")
+
+print(summary.to_string(index=False))
+
+# ============================================================
+# 10. QC AND VERSIONED EXPORT
+# ============================================================
+
+assert len(df) == EXPECTED_N
+assert df["Genome_ID"].is_unique
+assert df["Assembly_Accession"].is_unique
+
+assert set(
+    df["Assembly_Accession"]
+) == original_ids
+
+assert not (
+
+    df["Future_Date_Endpoint_Flag"]
+
+    & df["Collection_Year_R1B"].notna()
+
+).any()
+
+df["Metadata_Revision_Status"] = (
+    "PROVISIONAL_SEMANTIC_REVIEW_REQUIRED"
+)
+
+OUT.mkdir(parents=True, exist_ok=False)
+
+df.to_parquet(
+
+    OUT / "01_R1B_Metadata_Candidate.parquet",
+
+    index=False
+
+)
+
+country_unmapped.to_csv(
+
+    OUT / "02_R1B_Unmapped_Country_Review.csv",
+
+    index=False
+
+)
+
+host_inventory.to_csv(
+
+    OUT / "03_R1B_Host_Value_Inventory.csv",
+
+    index=False
+
+)
+
+source_inventory.to_csv(
+
+    OUT / "04_R1B_Isolation_Source_Value_Inventory.csv",
+
+    index=False
+
+)
+
+sector_host.to_csv(
+
+    OUT / "05_R1B_OneHealth_Host_Crosswalk.csv"
+
+)
+
+review.to_csv(
+
+    OUT / "06_R1B_Semantic_Review_Queue.csv",
+
+    index=False
+
+)
+
+summary.to_csv(
+
+    OUT / "07_R1B_Metadata_Coverage.csv",
+
+    index=False
+
+)
+
+log = {
+
+    "phase": "Phase5G_R1B",
+
+    "version": "1.0",
+
+    "timestamp_utc":
+        datetime.now(timezone.utc).isoformat(),
+
+    "python": sys.version.split()[0],
+
+    "pandas": pd.__version__,
+
+    "pycountry": pycountry.__version__,
+
+    "source_manifest_sha256": sha256(
+
+        SOURCE / "07_R1A_SHA256_Manifest.csv"
+
+    ),
+
+    "input_records": len(df),
+
+    "output_records": len(df),
+
+    "source_files_verified": len(manifest),
+
+    "country_unmapped_records": len(country_unmapped),
+
+    "semantic_review_genomes": len(review),
+
+    "automatic_supplementary_integration": False,
+
+    "automatic_fuzzy_country_matching": False,
+
+    "automatic_host_source_reclassification": False,
+
+    "structural_qc_pass": True,
+
+    "semantic_validation_complete": False,
+
+    "release_status": "PROVISIONAL"
+
+}
+
+(OUT / "08_R1B_Run_Log.json").write_text(
+
+    json.dumps(log, indent=2),
+
+    encoding="utf-8"
+
+)
+
+output_manifest = pd.DataFrame([
+
+    {
+
+        "File": path.name,
+
+        "Size_Bytes": path.stat().st_size,
+
+        "SHA256": sha256(path)
+
+    }
+
+    for path in sorted(OUT.iterdir())
+
+    if path.is_file()
+
+])
+
+output_manifest.to_csv(
+
+    OUT / "09_R1B_SHA256_Manifest.csv",
+
+    index=False
+
+)
+
+# Reconfirm source integrity after export.
+
+for row in manifest.itertuples(index=False):
+
+    assert sha256(
+        SOURCE / row.File
+    ) == row.SHA256
+
+print("\n=== OUTPUT FILES ===")
+
+print(output_manifest.to_string(index=False))
+
+print("\n=== PHASE 5G-R1B COMPLETE ===")
+
+print("Structural QC: PASS")
+print("Genome records:", len(df))
+print("Original R1A files modified: 0")
+print("Original genomic analyses rerun: 0")
+print("Release status: PROVISIONAL")
+
+print("\nOutput directory:", OUT)

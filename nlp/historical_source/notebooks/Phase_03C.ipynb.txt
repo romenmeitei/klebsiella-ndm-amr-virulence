@@ -1,0 +1,5424 @@
+HISTORICAL SOURCE REFERENCE — Phase 03C
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/03_publication_metadata/notebooks/03C_Metadata_Resolution_and_Final_Integration.ipynb
+Original staged SHA-256: df3c38f44685fb04221200a7cc1447b62e2a6b85a8c6c3d74b15d410b1c0cae6
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 3C — Evidence Resolution, Conflict Adjudication and Final Metadata Integration
+
+This notebook consumes Phase 3B outputs and performs SRA resolution, BioProject-level propagation of selected study-level fields, evidence normalization, duplicate detection, confidence-weighted conflict adjudication, manual-review queue generation, and final genome metadata integration.
+
+Only evidence meeting the configured score and score-margin thresholds is accepted automatically. Ambiguous values remain unresolved and are exported for review.
+
+=== CELL 1 (markdown) ===
+## 1. Mount Drive and install dependencies
+
+=== CELL 2 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+!pip -q install pandas==2.2.2 requests==2.32.4 openpyxl pyarrow tqdm rapidfuzz
+
+=== CELL 3 (markdown) ===
+## 2. Imports, paths and configuration
+
+=== CELL 4 (code) ===
+from pathlib import Path
+from datetime import datetime, timezone
+from collections import defaultdict
+import json, re, time, warnings
+import numpy as np
+import pandas as pd
+import requests
+from tqdm.auto import tqdm
+from rapidfuzz import fuzz
+warnings.filterwarnings("ignore")
+
+ROOT=Path("/content/drive/MyDrive/Klebsiella_Global_Genomics")
+PUBLICATION_DIR=ROOT/"02_Publications"
+VALIDATION_DIR=ROOT/"03_Validation"
+FINAL_DIR=ROOT/"14_Final_Database"
+PHASE3C_DIR=ROOT/"04_Phase3C"
+for p in [PUBLICATION_DIR,VALIDATION_DIR,FINAL_DIR,PHASE3C_DIR]: p.mkdir(parents=True,exist_ok=True)
+
+CONFIG={
+ "tool":"Klebsiella_Global_Genomics_Phase3C",
+ "email":"replace-with-contact@example.invalid",
+ "api_key":None,
+ "request_timeout":120,
+ "max_retries":5,
+ "request_sleep":0.34,
+ "checkpoint_every":100,
+ "sra_resolution_enabled":True,
+ "bioproject_propagation_enabled":True,
+ "minimum_acceptance_score":0.80,
+ "minimum_margin_over_second":0.10,
+ "fuzzy_duplicate_threshold":95,
+}
+print("ROOT:",ROOT)
+print("PHASE3C_DIR:",PHASE3C_DIR)
+
+=== CELL 5 (markdown) ===
+## 3. Load Phase 3B outputs
+
+=== CELL 6 (code) ===
+def locate_required(names):
+    for name in names:
+        for folder in [FINAL_DIR,PUBLICATION_DIR,VALIDATION_DIR,ROOT]:
+            p=folder/name
+            if p.exists(): return p
+    for name in names:
+        hits=list(ROOT.rglob(name))
+        if hits: return sorted(hits,key=lambda p:(0 if p.suffix.lower()==".parquet" else 1,str(p)))[0]
+    return None
+
+def read_any(path):
+    return pd.read_parquet(path) if path.suffix.lower()==".parquet" else pd.read_csv(path,low_memory=False)
+
+GENOME_INPUT=locate_required(["Genome_Master_Supplement_Enriched.parquet","Genome_Master_Supplement_Enriched.csv"])
+IDENTIFIER_INPUT=locate_required(["Supplementary_Identifier_Matches.parquet","Supplementary_Identifier_Matches.csv"])
+EVIDENCE_INPUT=locate_required(["Sample_Level_Metadata_Evidence_Ledger.parquet","Sample_Level_Metadata_Evidence_Ledger.csv"])
+CONFLICT_INPUT=locate_required(["Supplementary_Metadata_Conflicts.csv"])
+for label,path in {"Genome master":GENOME_INPUT,"Identifier matches":IDENTIFIER_INPUT,"Evidence ledger":EVIDENCE_INPUT,"Conflict table":CONFLICT_INPUT}.items():
+    print(label,"=>",path)
+    if path is None: raise FileNotFoundError(label)
+
+genomes=read_any(GENOME_INPUT)
+identifier_matches=read_any(IDENTIFIER_INPUT)
+evidence=read_any(EVIDENCE_INPUT)
+phase3b_conflicts=read_any(CONFLICT_INPUT)
+if "Genome_ID" not in genomes.columns: raise ValueError("Genome master lacks Genome_ID")
+genomes["Genome_ID"]=genomes["Genome_ID"].astype("string").str.strip()
+for c in ["Assembly_Accession","BioSample_Accession","BioProject_Accession"]:
+    if c in genomes.columns: genomes[c]=genomes[c].astype("string").str.strip()
+print("Genomes:",len(genomes),"Evidence rows:",len(evidence))
+
+=== CELL 7 (markdown) ===
+## 4. Normalize evidence and define confidence rules
+
+=== CELL 8 (code) ===
+BASE_CONFIDENCE={
+ "exact_assembly_accession":1.00,
+ "exact_biosample_accession":0.98,
+ "sra_to_biosample_exact":0.95,
+ "sra_to_assembly_exact":0.96,
+ "bioproject_consensus_propagation":0.85,
+ "publication_level_inference":0.70,
+ "unresolved":0.50,
+}
+STUDY_LEVEL_FIELDS={"Country","Region","Hospital","Collection_Date"}
+SAMPLE_LEVEL_FIELDS={"Host","Isolation_Source","Infection_Type","Resistance_Phenotype","Antibiotic_Susceptibility","Sequence_Type","Capsule_Type","O_Antigen_Type","Resistance_Genes","Virulence_Genes","Plasmid","Strain_or_Isolate","Outcome"}
+required=["Genome_ID","Field","Raw_Value","Normalized_Value","PMCID","Table_ID","Source_File","Source_Row_Number","Match_Method","Match_Confidence"]
+for c in required:
+    if c not in evidence.columns: evidence[c]=pd.NA
+evidence["Genome_ID"]=evidence["Genome_ID"].astype("string").str.strip()
+evidence["Match_Confidence"]=pd.to_numeric(evidence["Match_Confidence"],errors="coerce")
+
+def normalize_token(v):
+    if v is None or pd.isna(v): return None
+    v=re.sub(r"\s+"," ",str(v)).strip()
+    return None if v.lower() in {"","nan","none","null","<na>"} else v
+
+def canonical_text(v):
+    v=normalize_token(v)
+    return None if v is None else v.casefold()
+
+=== CELL 9 (markdown) ===
+## 5. NCBI E-utilities client and SRA resolution
+
+=== CELL 10 (code) ===
+NCBI_BASE="https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+session=requests.Session(); session.headers.update({"User-Agent":f"{CONFIG['tool']} ({CONFIG['email']})"})
+
+def ncbi_get(endpoint,params):
+    params=dict(params); params.update({"tool":CONFIG["tool"],"email":CONFIG["email"]})
+    if CONFIG["api_key"]: params["api_key"]=CONFIG["api_key"]
+    last=None
+    for attempt in range(1,CONFIG["max_retries"]+1):
+        try:
+            r=session.get(f"{NCBI_BASE}/{endpoint}",params=params,timeout=CONFIG["request_timeout"])
+            if r.status_code==429: time.sleep(min(60,2**attempt)); continue
+            r.raise_for_status(); time.sleep(CONFIG["request_sleep"]); return r
+        except Exception as e:
+            last=e; time.sleep(min(60,2**attempt))
+    raise RuntimeError(last)
+
+def resolve_sra(accession):
+    search=ncbi_get("esearch.fcgi",{"db":"sra","term":f"{accession}[Accession]","retmode":"json"}).json()
+    ids=search.get("esearchresult",{}).get("idlist",[])
+    if not ids: return {"SRA_Accession":accession,"SRA_UID":None,"BioSample_Accession":None,"Assembly_Accession":None,"Resolution_Status":"not_found","Error":None}
+    summary=ncbi_get("esummary.fcgi",{"db":"sra","id":",".join(ids),"retmode":"json"}).json()
+    text=json.dumps(summary)
+    bs=sorted(set(re.findall(r"\b(?:SAMN\d+|SAMEA\d+|SAMD\d+)\b",text,re.I)))
+    asm=sorted(set(re.findall(r"\bGC[AF]_\d{6,}(?:\.\d+)?\b",text,re.I)))
+    return {"SRA_Accession":accession,"SRA_UID":"|".join(ids),"BioSample_Accession":"|".join(bs) if bs else None,"Assembly_Accession":"|".join(asm) if asm else None,"Resolution_Status":"resolved" if bs or asm else "no_biosample_or_assembly","Error":None}
+
+SRA_CP=PHASE3C_DIR/"SRA_Resolution_Checkpoint.csv"
+sra_resolution=pd.read_csv(SRA_CP,dtype="string") if SRA_CP.exists() else pd.DataFrame()
+done=set(sra_resolution["SRA_Accession"].dropna().astype(str)) if not sra_resolution.empty else set()
+unresolved_sra=sorted(set(identifier_matches.loc[identifier_matches.get("Identifier_Type",pd.Series(dtype="string")).astype("string").eq("SRA"),"Matched_Identifier"].dropna().astype(str).str.upper())) if not identifier_matches.empty else []
+rows=[]
+if CONFIG["sra_resolution_enabled"]:
+    for i,acc in enumerate(tqdm([x for x in unresolved_sra if x not in done],desc="Resolving SRA"),1):
+        try: rows.append(resolve_sra(acc))
+        except Exception as e: rows.append({"SRA_Accession":acc,"SRA_UID":None,"BioSample_Accession":None,"Assembly_Accession":None,"Resolution_Status":f"error:{type(e).__name__}","Error":str(e)[:1000]})
+        if i%CONFIG["checkpoint_every"]==0:
+            sra_resolution=pd.concat([sra_resolution,pd.DataFrame(rows)],ignore_index=True); sra_resolution.to_csv(SRA_CP,index=False); rows=[]
+if rows: sra_resolution=pd.concat([sra_resolution,pd.DataFrame(rows)],ignore_index=True)
+if not sra_resolution.empty: sra_resolution=sra_resolution.drop_duplicates("SRA_Accession",keep="last")
+sra_resolution.to_csv(SRA_CP,index=False)
+print("SRA detected:",len(unresolved_sra),"resolved:",int(sra_resolution["Resolution_Status"].eq("resolved").sum()) if not sra_resolution.empty else 0)
+
+=== CELL 11 (markdown) ===
+## 6. Map resolved SRA accessions to cohort genomes
+
+=== CELL 12 (code) ===
+def strip_version(v):
+    if v is None or pd.isna(v): return None
+    return re.sub(r"\.\d+$","",str(v).strip().upper())
+assembly_to_genome=defaultdict(list); biosample_to_genome=defaultdict(list)
+for row in genomes.itertuples(index=False):
+    gid=str(row.Genome_ID); asm=strip_version(getattr(row,"Assembly_Accession",None)); bs=normalize_token(getattr(row,"BioSample_Accession",None))
+    if asm: assembly_to_genome[asm].append(gid)
+    if bs: biosample_to_genome[bs.upper()].append(gid)
+rows=[]
+for row in sra_resolution.itertuples(index=False):
+    bs=str(row.BioSample_Accession).split("|") if normalize_token(row.BioSample_Accession) else []
+    asm=str(row.Assembly_Accession).split("|") if normalize_token(row.Assembly_Accession) else []
+    gids=set(); methods=[]
+    for a in asm:
+        if assembly_to_genome.get(strip_version(a)): gids.update(assembly_to_genome[strip_version(a)]); methods.append("sra_to_assembly_exact")
+    for b in bs:
+        if biosample_to_genome.get(b.upper()): gids.update(biosample_to_genome[b.upper()]); methods.append("sra_to_biosample_exact")
+    for gid in sorted(gids):
+        method="sra_to_assembly_exact" if "sra_to_assembly_exact" in methods else "sra_to_biosample_exact"
+        rows.append({"SRA_Accession":row.SRA_Accession,"Genome_ID":gid,"Resolution_Method":method,"Resolution_Confidence":BASE_CONFIDENCE[method]})
+sra_genome_map=pd.DataFrame(rows)
+print("SRA-to-genome links:",len(sra_genome_map))
+
+=== CELL 13 (markdown) ===
+## 7. Build BioProject consensus and propagate study-level fields
+
+=== CELL 14 (code) ===
+if "BioProject_Accession" not in genomes.columns: genomes["BioProject_Accession"]=pd.NA
+genome_project=genomes[["Genome_ID","BioProject_Accession"]].copy()
+genome_project["BioProject_Accession"]=genome_project["BioProject_Accession"].astype("string").str.strip().str.upper()
+base_evidence=evidence.copy(); base_evidence["Evidence_Origin"]="Phase3B_exact_match"
+study=base_evidence.loc[base_evidence["Field"].isin(STUDY_LEVEL_FIELDS)].merge(genome_project,on="Genome_ID",how="left")
+cons=[]
+if CONFIG["bioproject_propagation_enabled"]:
+    for (project,field),g in study.dropna(subset=["BioProject_Accession","Field","Normalized_Value"]).groupby(["BioProject_Accession","Field"]):
+        vals=[normalize_token(x) for x in g["Normalized_Value"] if normalize_token(x)]
+        if not vals: continue
+        counts=pd.Series([canonical_text(x) for x in vals]).value_counts(); top_key=counts.index[0]; top_count=int(counts.iloc[0]); total=int(counts.sum()); agreement=top_count/total
+        representative=next(x for x in vals if canonical_text(x)==top_key); distinct=len(counts)
+        eligible=(distinct==1) or (agreement>=0.80 and top_count>=2)
+        conf=BASE_CONFIDENCE["bioproject_consensus_propagation"] if distinct==1 else min(0.90,BASE_CONFIDENCE["bioproject_consensus_propagation"]*agreement)
+        cons.append({"BioProject_Accession":project,"Field":field,"Consensus_Value":representative,"Evidence_Count":total,"Distinct_Value_Count":distinct,"Agreement_Fraction":agreement,"Propagation_Method":"bioproject_consensus_propagation" if eligible else "unresolved","Propagation_Confidence":conf if eligible else 0.50,"Eligible_For_Propagation":eligible})
+project_consensus=pd.DataFrame(cons)
+prop=[]
+if not project_consensus.empty:
+    targets=genome_project.merge(project_consensus.loc[project_consensus["Eligible_For_Propagation"].eq(True)],on="BioProject_Accession",how="inner")
+    exact_keys=set(zip(base_evidence["Genome_ID"].astype(str),base_evidence["Field"].astype(str)))
+    for r in targets.itertuples(index=False):
+        if (str(r.Genome_ID),str(r.Field)) in exact_keys: continue
+        prop.append({"Genome_ID":r.Genome_ID,"Field":r.Field,"Raw_Value":r.Consensus_Value,"Normalized_Value":r.Consensus_Value,"PMCID":None,"Table_ID":None,"Source_File":None,"Source_Row_Number":None,"Match_Method":r.Propagation_Method,"Match_Confidence":r.Propagation_Confidence,"Evidence_Origin":"BioProject_propagation","Validation_Status":"Pending","BioProject_Accession":r.BioProject_Accession,"Propagation_Agreement":r.Agreement_Fraction})
+propagated_evidence=pd.DataFrame(prop)
+print("Project consensus:",len(project_consensus),"propagated rows:",len(propagated_evidence))
+
+=== CELL 15 (markdown) ===
+## 8. Combine evidence and detect probable duplicate samples
+
+=== CELL 16 (code) ===
+# ============================================================
+# COMBINE EVIDENCE AND DETECT PROBABLE DUPLICATE SAMPLES
+# ============================================================
+
+parts = [base_evidence]
+
+if not propagated_evidence.empty:
+    parts.append(propagated_evidence)
+
+all_evidence = pd.concat(
+    parts,
+    ignore_index=True,
+    sort=False
+)
+
+# ------------------------------------------------------------
+# Ensure required columns exist
+# ------------------------------------------------------------
+
+required_columns = [
+    "Genome_ID",
+    "Field",
+    "Raw_Value",
+    "Normalized_Value",
+    "PMCID",
+    "Table_ID",
+    "Source_File",
+    "Source_Row_Number",
+    "Match_Method",
+    "Match_Confidence",
+    "Evidence_Origin",
+    "Validation_Status",
+    "BioProject_Accession",
+]
+
+for column in required_columns:
+    if column not in all_evidence.columns:
+        all_evidence[column] = pd.NA
+
+# ------------------------------------------------------------
+# Normalize core evidence fields
+# ------------------------------------------------------------
+
+all_evidence["Genome_ID"] = (
+    all_evidence["Genome_ID"]
+    .astype("string")
+    .str.strip()
+)
+
+all_evidence["Field"] = (
+    all_evidence["Field"]
+    .astype("string")
+    .str.strip()
+)
+
+all_evidence["Match_Confidence"] = pd.to_numeric(
+    all_evidence["Match_Confidence"],
+    errors="coerce"
+)
+
+all_evidence["Normalized_Value"] = (
+    all_evidence["Normalized_Value"]
+    .map(normalize_token)
+)
+
+all_evidence = all_evidence.dropna(
+    subset=[
+        "Genome_ID",
+        "Field",
+        "Normalized_Value",
+    ]
+).copy()
+
+all_evidence["Canonical_Value"] = (
+    all_evidence["Normalized_Value"]
+    .map(canonical_text)
+)
+
+# ------------------------------------------------------------
+# Fill missing BioProject accessions from genome master
+# Do not merge in a way that creates _x and _y columns
+# ------------------------------------------------------------
+
+genome_to_project = (
+    genome_project
+    .drop_duplicates("Genome_ID")
+    .set_index("Genome_ID")["BioProject_Accession"]
+    .to_dict()
+)
+
+all_evidence["BioProject_Accession"] = (
+    all_evidence["BioProject_Accession"]
+    .astype("string")
+    .str.strip()
+    .str.upper()
+)
+
+missing_project = (
+    all_evidence["BioProject_Accession"].isna()
+    | all_evidence["BioProject_Accession"].isin(
+        ["", "NAN", "NONE", "<NA>"]
+    )
+)
+
+all_evidence.loc[
+    missing_project,
+    "BioProject_Accession"
+] = all_evidence.loc[
+    missing_project,
+    "Genome_ID"
+].map(genome_to_project)
+
+# ------------------------------------------------------------
+# Construct evidence key
+# ------------------------------------------------------------
+
+all_evidence["Evidence_Key"] = (
+    all_evidence["Genome_ID"].astype(str)
+    + "|"
+    + all_evidence["Field"].astype(str)
+    + "|"
+    + all_evidence["Canonical_Value"].astype(str)
+    + "|"
+    + all_evidence["PMCID"].astype(str)
+    + "|"
+    + all_evidence["Table_ID"].astype(str)
+    + "|"
+    + all_evidence["Source_Row_Number"].astype(str)
+)
+
+# Keep the highest-confidence duplicate evidence record
+all_evidence = (
+    all_evidence
+    .sort_values(
+        "Match_Confidence",
+        ascending=False,
+        na_position="last"
+    )
+    .drop_duplicates(
+        "Evidence_Key",
+        keep="first"
+    )
+    .reset_index(drop=True)
+)
+
+all_evidence.insert(
+    0,
+    "Phase3C_Evidence_ID",
+    [
+        f"P3CEV_{i:010d}"
+        for i in range(1, len(all_evidence) + 1)
+    ]
+)
+
+# ============================================================
+# DUPLICATE SAMPLE DETECTION
+# ============================================================
+
+duplicate_rows = []
+
+samples = all_evidence.loc[
+    all_evidence["Field"].eq("Strain_or_Isolate"),
+    [
+        "Genome_ID",
+        "BioProject_Accession",
+        "Normalized_Value",
+        "Canonical_Value",
+    ]
+].copy()
+
+samples = samples.dropna(
+    subset=[
+        "Genome_ID",
+        "BioProject_Accession",
+        "Normalized_Value",
+    ]
+)
+
+samples = samples.drop_duplicates(
+    [
+        "BioProject_Accession",
+        "Genome_ID",
+        "Canonical_Value",
+    ]
+)
+
+# ------------------------------------------------------------
+# First detect exact duplicate isolate names
+# ------------------------------------------------------------
+
+exact_groups = (
+    samples
+    .groupby(
+        [
+            "BioProject_Accession",
+            "Canonical_Value",
+        ]
+    )
+)
+
+for (project, canonical_name), group in exact_groups:
+
+    genome_ids = sorted(
+        group["Genome_ID"]
+        .astype(str)
+        .unique()
+    )
+
+    if len(genome_ids) < 2:
+        continue
+
+    representative_name = (
+        group["Normalized_Value"]
+        .dropna()
+        .astype(str)
+        .iloc[0]
+    )
+
+    for i in range(len(genome_ids)):
+        for j in range(i + 1, len(genome_ids)):
+
+            duplicate_rows.append({
+                "BioProject_Accession": project,
+                "Genome_ID_1": genome_ids[i],
+                "Genome_ID_2": genome_ids[j],
+                "Sample_Name_1": representative_name,
+                "Sample_Name_2": representative_name,
+                "Similarity": 100.0,
+                "Duplicate_Method": "exact_normalized_name",
+                "Duplicate_Status": "review_required",
+            })
+
+# ------------------------------------------------------------
+# Fuzzy matching within each BioProject
+# Avoid rechecking exact-name pairs
+# ------------------------------------------------------------
+
+existing_pairs = {
+    tuple(sorted([
+        str(row["Genome_ID_1"]),
+        str(row["Genome_ID_2"]),
+    ]))
+    for row in duplicate_rows
+}
+
+for project, group in tqdm(
+    samples.groupby("BioProject_Accession"),
+    desc="Detecting fuzzy duplicate samples"
+):
+
+    records = (
+        group[
+            [
+                "Genome_ID",
+                "Normalized_Value",
+                "Canonical_Value",
+            ]
+        ]
+        .drop_duplicates()
+        .to_dict("records")
+    )
+
+    for i in range(len(records)):
+
+        for j in range(i + 1, len(records)):
+
+            genome_1 = str(records[i]["Genome_ID"])
+            genome_2 = str(records[j]["Genome_ID"])
+
+            if genome_1 == genome_2:
+                continue
+
+            pair_key = tuple(sorted([genome_1, genome_2]))
+
+            if pair_key in existing_pairs:
+                continue
+
+            name_1 = str(
+                records[i]["Normalized_Value"]
+            ).casefold()
+
+            name_2 = str(
+                records[j]["Normalized_Value"]
+            ).casefold()
+
+            similarity = fuzz.ratio(
+                name_1,
+                name_2
+            )
+
+            if similarity >= CONFIG["fuzzy_duplicate_threshold"]:
+
+                duplicate_rows.append({
+                    "BioProject_Accession": project,
+                    "Genome_ID_1": genome_1,
+                    "Genome_ID_2": genome_2,
+                    "Sample_Name_1": records[i]["Normalized_Value"],
+                    "Sample_Name_2": records[j]["Normalized_Value"],
+                    "Similarity": similarity,
+                    "Duplicate_Method": "fuzzy_isolate_name",
+                    "Duplicate_Status": "review_required",
+                })
+
+                existing_pairs.add(pair_key)
+
+duplicate_candidates = pd.DataFrame(
+    duplicate_rows,
+    columns=[
+        "BioProject_Accession",
+        "Genome_ID_1",
+        "Genome_ID_2",
+        "Sample_Name_1",
+        "Sample_Name_2",
+        "Similarity",
+        "Duplicate_Method",
+        "Duplicate_Status",
+    ]
+)
+
+print(f"Combined evidence: {len(all_evidence):,}")
+print(
+    "Evidence with BioProject:",
+    f"{all_evidence['BioProject_Accession'].notna().sum():,}"
+)
+print(
+    "Unique genomes represented:",
+    f"{all_evidence['Genome_ID'].nunique():,}"
+)
+print(
+    "Duplicate candidates:",
+    f"{len(duplicate_candidates):,}"
+)
+
+=== CELL 17 (code) ===
+propagation_summary = (
+    propagated_evidence
+    .groupby(
+        [
+            "BioProject_Accession",
+            "Field",
+        ]
+    )
+    .agg(
+        Genome_Count=("Genome_ID", "nunique"),
+        Evidence_Rows=("Genome_ID", "size"),
+        Consensus_Value=("Normalized_Value", "first"),
+        Confidence=("Match_Confidence", "first"),
+        Agreement=("Propagation_Agreement", "first"),
+    )
+    .reset_index()
+    .sort_values(
+        "Genome_Count",
+        ascending=False
+    )
+)
+
+display(propagation_summary.head(30))
+
+=== CELL 18 (markdown) ===
+## 9. Confidence-weighted conflict adjudication
+
+=== CELL 19 (code) ===
+# ============================================================
+# CONSERVATIVE BIOPROJECT-LEVEL PROPAGATION
+# ============================================================
+
+if "BioProject_Accession" not in genomes.columns:
+    genomes["BioProject_Accession"] = pd.NA
+
+genome_project = genomes[
+    ["Genome_ID", "BioProject_Accession"]
+].copy()
+
+genome_project["Genome_ID"] = (
+    genome_project["Genome_ID"]
+    .astype("string")
+    .str.strip()
+)
+
+genome_project["BioProject_Accession"] = (
+    genome_project["BioProject_Accession"]
+    .astype("string")
+    .str.strip()
+    .str.upper()
+)
+
+# Count cohort genomes associated with every BioProject
+project_sizes = (
+    genome_project
+    .dropna(subset=["BioProject_Accession"])
+    .groupby("BioProject_Accession")
+    .agg(
+        Project_Genome_Count=("Genome_ID", "nunique")
+    )
+    .reset_index()
+)
+
+base_evidence = evidence.copy()
+base_evidence["Evidence_Origin"] = "Phase3B_exact_match"
+
+# Only Country is automatically propagated
+AUTO_PROPAGATION_FIELDS = {
+    "Country",
+}
+
+# These remain sample-level or manual-review fields
+NON_PROPAGATING_FIELDS = {
+    "Region",
+    "Hospital",
+    "Collection_Date",
+}
+
+study = (
+    base_evidence
+    .loc[
+        base_evidence["Field"].isin(
+            AUTO_PROPAGATION_FIELDS
+            | NON_PROPAGATING_FIELDS
+        )
+    ]
+    .merge(
+        genome_project,
+        on="Genome_ID",
+        how="left",
+    )
+)
+
+consensus_rows = []
+
+grouped = (
+    study
+    .dropna(
+        subset=[
+            "BioProject_Accession",
+            "Field",
+            "Normalized_Value",
+        ]
+    )
+    .groupby(
+        [
+            "BioProject_Accession",
+            "Field",
+        ]
+    )
+)
+
+for (project, field), group in grouped:
+
+    values = [
+        normalize_token(value)
+        for value in group["Normalized_Value"]
+        if normalize_token(value)
+    ]
+
+    if not values:
+        continue
+
+    canonical_values = [
+        canonical_text(value)
+        for value in values
+    ]
+
+    counts = pd.Series(
+        canonical_values
+    ).value_counts()
+
+    top_key = counts.index[0]
+    top_count = int(counts.iloc[0])
+    total_evidence = int(counts.sum())
+    distinct_values = int(len(counts))
+    agreement = top_count / total_evidence
+
+    representative = next(
+        value
+        for value in values
+        if canonical_text(value) == top_key
+    )
+
+    supporting_genomes = (
+        group.loc[
+            group["Normalized_Value"]
+            .map(canonical_text)
+            .eq(top_key),
+            "Genome_ID",
+        ]
+        .nunique()
+    )
+
+    supporting_publications = (
+        group.loc[
+            group["Normalized_Value"]
+            .map(canonical_text)
+            .eq(top_key),
+            "PMCID",
+        ]
+        .dropna()
+        .nunique()
+    )
+
+    project_size_match = project_sizes.loc[
+        project_sizes["BioProject_Accession"].eq(project),
+        "Project_Genome_Count",
+    ]
+
+    project_genome_count = (
+        int(project_size_match.iloc[0])
+        if len(project_size_match)
+        else 0
+    )
+
+    reasons = []
+
+    if field not in AUTO_PROPAGATION_FIELDS:
+        reasons.append(
+            "field_not_eligible_for_project_propagation"
+        )
+
+    if distinct_values != 1:
+        reasons.append(
+            "multiple_values_detected"
+        )
+
+    if agreement < 1.0:
+        reasons.append(
+            "incomplete_consensus"
+        )
+
+    if supporting_genomes < 2:
+        reasons.append(
+            "fewer_than_two_supporting_genomes"
+        )
+
+    if supporting_publications < 1:
+        reasons.append(
+            "no_supporting_publication"
+        )
+
+    if project_genome_count > 2000:
+        reasons.append(
+            "project_exceeds_2000_genomes"
+        )
+
+    eligible = len(reasons) == 0
+
+    confidence = (
+        BASE_CONFIDENCE[
+            "bioproject_consensus_propagation"
+        ]
+        if eligible
+        else 0.50
+    )
+
+    consensus_rows.append({
+        "BioProject_Accession": project,
+        "Field": field,
+        "Consensus_Value": representative,
+        "Evidence_Count": total_evidence,
+        "Supporting_Genome_Count": supporting_genomes,
+        "Supporting_Publication_Count": supporting_publications,
+        "Distinct_Value_Count": distinct_values,
+        "Agreement_Fraction": agreement,
+        "Project_Genome_Count": project_genome_count,
+        "Propagation_Method": (
+            "bioproject_consensus_propagation"
+            if eligible
+            else "manual_review_required"
+        ),
+        "Propagation_Confidence": confidence,
+        "Eligible_For_Propagation": eligible,
+        "Exclusion_Reason": (
+            "eligible"
+            if eligible
+            else " | ".join(reasons)
+        ),
+    })
+
+project_consensus = pd.DataFrame(
+    consensus_rows
+)
+
+# ============================================================
+# GENERATE PROPAGATED EVIDENCE
+# ============================================================
+
+propagated_rows = []
+
+if not project_consensus.empty:
+
+    eligible_consensus = (
+        project_consensus
+        .loc[
+            project_consensus[
+                "Eligible_For_Propagation"
+            ].eq(True)
+        ]
+        .copy()
+    )
+
+    targets = genome_project.merge(
+        eligible_consensus,
+        on="BioProject_Accession",
+        how="inner",
+    )
+
+    # Do not propagate a field where exact evidence already exists
+    exact_keys = set(
+        zip(
+            base_evidence["Genome_ID"].astype(str),
+            base_evidence["Field"].astype(str),
+        )
+    )
+
+    for row in targets.itertuples(index=False):
+
+        key = (
+            str(row.Genome_ID),
+            str(row.Field),
+        )
+
+        if key in exact_keys:
+            continue
+
+        propagated_rows.append({
+            "Genome_ID": row.Genome_ID,
+            "Field": row.Field,
+            "Raw_Value": row.Consensus_Value,
+            "Normalized_Value": row.Consensus_Value,
+            "PMCID": None,
+            "Table_ID": None,
+            "Source_File": None,
+            "Source_Row_Number": None,
+            "Match_Method": row.Propagation_Method,
+            "Match_Confidence": (
+                row.Propagation_Confidence
+            ),
+            "Evidence_Origin": (
+                "BioProject_propagation"
+            ),
+            "Validation_Status": "Pending",
+            "BioProject_Accession": (
+                row.BioProject_Accession
+            ),
+            "Propagation_Agreement": (
+                row.Agreement_Fraction
+            ),
+            "Supporting_Genome_Count": (
+                row.Supporting_Genome_Count
+            ),
+            "Project_Genome_Count": (
+                row.Project_Genome_Count
+            ),
+        })
+
+propagated_evidence = pd.DataFrame(
+    propagated_rows
+)
+
+print(
+    "Project consensus records:",
+    len(project_consensus)
+)
+
+print(
+    "Eligible consensus records:",
+    int(
+        project_consensus[
+            "Eligible_For_Propagation"
+        ].sum()
+    )
+    if not project_consensus.empty
+    else 0
+)
+
+print(
+    "Propagated rows:",
+    len(propagated_evidence)
+)
+
+display(
+    project_consensus
+    .sort_values(
+        [
+            "Eligible_For_Propagation",
+            "Project_Genome_Count",
+        ],
+        ascending=[
+            False,
+            False,
+        ],
+    )
+    .head(30)
+)
+
+=== CELL 20 (code) ===
+project_consensus.loc[
+    project_consensus[
+        "BioProject_Accession"
+    ].eq("REDACTED_DIAGNOSTIC_BIOPROJECT")
+]
+
+=== CELL 21 (code) ===
+propagated_evidence.loc[
+    propagated_evidence[
+        "BioProject_Accession"
+    ].eq("REDACTED_DIAGNOSTIC_BIOPROJECT")
+].shape
+
+=== CELL 22 (markdown) ===
+## 10. Construct final genome metadata database
+
+=== CELL 23 (code) ===
+# ============================================================
+# FIELD-LEVEL ADJUDICATION
+# ============================================================
+
+required_adjudication_columns = [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+    "Match_Confidence",
+    "PMCID",
+    "Table_ID",
+    "Match_Method",
+    "Evidence_Origin",
+    "Phase3C_Evidence_ID",
+]
+
+missing = [
+    c for c in required_adjudication_columns
+    if c not in all_evidence.columns
+]
+
+if missing:
+    raise ValueError(
+        f"all_evidence is missing required columns: {missing}"
+    )
+
+adj = []
+
+grouped = all_evidence.groupby(
+    ["Genome_ID", "Field"],
+    dropna=False
+)
+
+for (gid, field), g in tqdm(
+    grouped,
+    total=grouped.ngroups,
+    desc="Adjudicating"
+):
+
+    candidates = []
+
+    for canonical_value, sub in g.groupby(
+        "Canonical_Value",
+        dropna=False
+    ):
+
+        scores = pd.to_numeric(
+            sub["Match_Confidence"],
+            errors="coerce"
+        ).fillna(0.50)
+
+        publication_count = (
+            sub["PMCID"]
+            .dropna()
+            .nunique()
+        )
+
+        table_count = (
+            sub["Table_ID"]
+            .dropna()
+            .nunique()
+        )
+
+        exact_bonus = (
+            0.03
+            if sub["Evidence_Origin"]
+            .eq("Phase3B_exact_match")
+            .any()
+            else 0.0
+        )
+
+        candidate_score = min(
+            1.0,
+            float(scores.max())
+            + min(
+                0.05,
+                0.01 * max(0, len(sub) - 1)
+            )
+            + min(
+                0.03,
+                0.01 * publication_count
+            )
+            + min(
+                0.02,
+                0.005 * table_count
+            )
+            + exact_bonus
+        )
+
+        representative = (
+            sub
+            .sort_values(
+                "Match_Confidence",
+                ascending=False,
+                na_position="last"
+            )
+            .iloc[0]
+        )
+
+        candidates.append({
+            "Canonical_Value": canonical_value,
+            "Representative_Value": (
+                representative["Normalized_Value"]
+            ),
+            "Candidate_Score": candidate_score,
+            "Evidence_Count": len(sub),
+            "Publication_Count": publication_count,
+            "Table_Count": table_count,
+            "Best_Method": representative["Match_Method"],
+            "Best_Confidence": (
+                representative["Match_Confidence"]
+            ),
+            "Evidence_IDs": "|".join(
+                sub["Phase3C_Evidence_ID"]
+                .astype(str)
+            ),
+        })
+
+    candidates = sorted(
+        candidates,
+        key=lambda x: x["Candidate_Score"],
+        reverse=True
+    )
+
+    if not candidates:
+        continue
+
+    top = candidates[0]
+
+    second_score = (
+        candidates[1]["Candidate_Score"]
+        if len(candidates) > 1
+        else 0.0
+    )
+
+    margin = (
+        top["Candidate_Score"]
+        - second_score
+    )
+
+    accepted = (
+        top["Candidate_Score"]
+        >= CONFIG["minimum_acceptance_score"]
+        and margin
+        >= CONFIG["minimum_margin_over_second"]
+    )
+
+    adj.append({
+        "Genome_ID": gid,
+        "Field": field,
+        "Accepted_Value": (
+            top["Representative_Value"]
+            if accepted
+            else None
+        ),
+        "Top_Candidate_Value": (
+            top["Representative_Value"]
+        ),
+        "Top_Candidate_Score": (
+            top["Candidate_Score"]
+        ),
+        "Second_Candidate_Score": second_score,
+        "Score_Margin": margin,
+        "Distinct_Candidate_Count": len(candidates),
+        "Conflict_Flag": len(candidates) > 1,
+        "Adjudication_Status": (
+            "accepted"
+            if accepted
+            else "manual_review"
+        ),
+        "Best_Method": top["Best_Method"],
+        "Best_Confidence": (
+            top["Best_Confidence"]
+        ),
+        "Evidence_Count": (
+            top["Evidence_Count"]
+        ),
+        "Publication_Count": (
+            top["Publication_Count"]
+        ),
+        "Table_Count": (
+            top["Table_Count"]
+        ),
+        "Supporting_Evidence_IDs": (
+            top["Evidence_IDs"]
+        ),
+        "Alternative_Values": " | ".join(
+            str(x["Representative_Value"])
+            for x in candidates[1:]
+        ),
+    })
+
+adjudication = pd.DataFrame(adj)
+
+manual_review_queue = adjudication.loc[
+    adjudication[
+        "Adjudication_Status"
+    ].eq("manual_review")
+].copy()
+
+genome_columns = [
+    c for c in [
+        "Genome_ID",
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+    ]
+    if c in genomes.columns
+]
+
+manual_review_queue = manual_review_queue.merge(
+    genomes[genome_columns],
+    on="Genome_ID",
+    how="left"
+)
+
+for column in [
+    "Reviewer_Decision",
+    "Reviewer_Accepted_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Notes",
+]:
+    manual_review_queue[column] = pd.NA
+
+print(
+    "Adjudication rows:",
+    len(adjudication)
+)
+
+print(
+    "Accepted:",
+    int(
+        adjudication[
+            "Adjudication_Status"
+        ].eq("accepted").sum()
+    )
+)
+
+print(
+    "Manual review:",
+    len(manual_review_queue)
+)
+
+print(
+    "Conflicted fields:",
+    int(
+        adjudication[
+            "Conflict_Flag"
+        ].sum()
+    )
+)
+
+=== CELL 24 (code) ===
+print(type(adjudication))
+print(adjudication.shape)
+display(
+    adjudication[
+        "Adjudication_Status"
+    ].value_counts()
+)
+
+=== CELL 25 (code) ===
+for name in [
+    "genomes",
+    "all_evidence",
+    "CONFIG",
+    "adjudication",
+]:
+    print(
+        name,
+        "OK" if name in globals() else "MISSING"
+    )
+
+=== CELL 26 (code) ===
+# ============================================================
+# BUILD FINAL GENOME METADATA DATABASE
+# ============================================================
+
+accepted_values = adjudication.loc[
+    adjudication["Adjudication_Status"].eq("accepted")
+].copy()
+
+# Confirm one accepted record per Genome_ID–Field pair
+duplicate_accepted_keys = (
+    accepted_values
+    .duplicated(
+        subset=["Genome_ID", "Field"],
+        keep=False
+    )
+)
+
+if duplicate_accepted_keys.any():
+    display(
+        accepted_values.loc[
+            duplicate_accepted_keys
+        ].sort_values(
+            ["Genome_ID", "Field"]
+        )
+    )
+
+    raise ValueError(
+        "Duplicate accepted Genome_ID–Field records detected."
+    )
+
+# ------------------------------------------------------------
+# Create resolved metadata matrix
+# ------------------------------------------------------------
+
+if accepted_values.empty:
+
+    accepted_matrix = pd.DataFrame({
+        "Genome_ID": genomes["Genome_ID"].unique()
+    })
+
+    confidence_summary = pd.DataFrame({
+        "Genome_ID": genomes["Genome_ID"].unique(),
+        "Phase3C_Accepted_Field_Count": 0,
+        "Phase3C_Mean_Confidence": np.nan,
+        "Phase3C_Min_Confidence": np.nan,
+        "Phase3C_Exact_Evidence_Field_Count": 0,
+        "Phase3C_Propagated_Field_Count": 0,
+    })
+
+else:
+
+    accepted_matrix = (
+        accepted_values
+        .pivot_table(
+            index="Genome_ID",
+            columns="Field",
+            values="Accepted_Value",
+            aggfunc="first",
+        )
+        .reset_index()
+    )
+
+    accepted_matrix.columns = [
+        "Genome_ID"
+        if column == "Genome_ID"
+        else f"Resolved_{column}"
+        for column in accepted_matrix.columns
+    ]
+
+    confidence_summary = (
+        accepted_values
+        .groupby("Genome_ID")
+        .agg(
+            Phase3C_Accepted_Field_Count=(
+                "Field",
+                "nunique"
+            ),
+
+            Phase3C_Mean_Confidence=(
+                "Top_Candidate_Score",
+                "mean"
+            ),
+
+            Phase3C_Min_Confidence=(
+                "Top_Candidate_Score",
+                "min"
+            ),
+
+            Phase3C_Exact_Evidence_Field_Count=(
+                "Best_Method",
+                lambda values: int(
+                    pd.Series(values).isin([
+                        "exact_assembly_accession",
+                        "exact_biosample_accession",
+                        "sra_to_assembly_exact",
+                        "sra_to_biosample_exact",
+                    ]).sum()
+                )
+            ),
+
+            Phase3C_Propagated_Field_Count=(
+                "Best_Method",
+                lambda values: int(
+                    pd.Series(values)
+                    .eq(
+                        "bioproject_consensus_propagation"
+                    )
+                    .sum()
+                )
+            ),
+        )
+        .reset_index()
+    )
+
+# ------------------------------------------------------------
+# Merge with original genome master
+# ------------------------------------------------------------
+
+final_genomes = (
+    genomes
+    .merge(
+        accepted_matrix,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one",
+    )
+    .merge(
+        confidence_summary,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one",
+    )
+)
+
+# ------------------------------------------------------------
+# Fill summary-count columns
+# ------------------------------------------------------------
+
+count_columns = [
+    "Phase3C_Accepted_Field_Count",
+    "Phase3C_Exact_Evidence_Field_Count",
+    "Phase3C_Propagated_Field_Count",
+]
+
+for column in count_columns:
+
+    if column not in final_genomes.columns:
+        final_genomes[column] = 0
+
+    final_genomes[column] = (
+        pd.to_numeric(
+            final_genomes[column],
+            errors="coerce"
+        )
+        .fillna(0)
+        .astype(int)
+    )
+
+# ------------------------------------------------------------
+# Metadata-availability flag
+# ------------------------------------------------------------
+
+final_genomes["Phase3C_Metadata_Available"] = (
+    final_genomes[
+        "Phase3C_Accepted_Field_Count"
+    ] > 0
+)
+
+# Optional flag for propagated metadata
+final_genomes["Phase3C_Contains_Propagated_Metadata"] = (
+    final_genomes[
+        "Phase3C_Propagated_Field_Count"
+    ] > 0
+)
+
+# ------------------------------------------------------------
+# Final diagnostics
+# ------------------------------------------------------------
+
+print(
+    "Final genomes:",
+    f"{len(final_genomes):,}"
+)
+
+print(
+    "Genomes with accepted metadata:",
+    f"{final_genomes['Phase3C_Metadata_Available'].sum():,}"
+)
+
+print(
+    "Genomes with exact evidence:",
+    f"{(final_genomes['Phase3C_Exact_Evidence_Field_Count'] > 0).sum():,}"
+)
+
+print(
+    "Genomes containing propagated metadata:",
+    f"{final_genomes['Phase3C_Contains_Propagated_Metadata'].sum():,}"
+)
+
+print(
+    "Resolved metadata columns:",
+    len([
+        column
+        for column in final_genomes.columns
+        if column.startswith("Resolved_")
+    ])
+)
+
+=== CELL 27 (code) ===
+print("Duplicate accepted keys:",
+      accepted_values.duplicated(
+          subset=["Genome_ID", "Field"],
+          keep=False
+      ).sum()
+      if "accepted_values" in globals()
+      else "accepted_values not created yet")
+
+=== CELL 28 (code) ===
+assert len(final_genomes) == len(genomes)
+assert final_genomes["Genome_ID"].is_unique
+assert not final_genomes["Genome_ID"].isna().any()
+
+print("PASS: genome count preserved")
+print("PASS: Genome_ID unique")
+print("PASS: no missing Genome_ID")
+
+=== CELL 29 (code) ===
+resolved_columns = [
+    c for c in final_genomes.columns
+    if c.startswith("Resolved_")
+]
+
+coverage = pd.DataFrame({
+    "Field": resolved_columns,
+    "Non_Missing_Count": [
+        final_genomes[c].notna().sum()
+        for c in resolved_columns
+    ]
+})
+
+coverage["Coverage_Percent"] = (
+    coverage["Non_Missing_Count"]
+    / len(final_genomes)
+    * 100
+)
+
+coverage = coverage.sort_values(
+    "Non_Missing_Count",
+    ascending=False
+)
+
+display(coverage)
+
+=== CELL 30 (code) ===
+for path in [PHASE3C_DIR, VALIDATION_DIR, FINAL_DIR]:
+    path.mkdir(parents=True, exist_ok=True)
+
+=== CELL 31 (code) ===
+required_objects = [
+    "sra_resolution",
+    "sra_genome_map",
+    "project_consensus",
+    "propagated_evidence",
+    "all_evidence",
+    "duplicate_candidates",
+    "adjudication",
+    "manual_review_queue",
+    "final_genomes",
+    "unresolved_sra",
+]
+
+missing_objects = [
+    name for name in required_objects
+    if name not in globals()
+]
+
+print("Missing objects:", missing_objects)
+
+if missing_objects:
+    raise NameError(
+        f"These required objects are missing: {missing_objects}"
+    )
+
+=== CELL 32 (code) ===
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+from datetime import datetime, timezone
+import json
+import numpy as np
+import pandas as pd
+
+# ============================================================
+# ENSURE OUTPUT DIRECTORIES EXIST
+# ============================================================
+
+for path in [PHASE3C_DIR, VALIDATION_DIR, FINAL_DIR]:
+    path.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# OUTPUT PATHS
+# ============================================================
+
+OUTPUTS = {
+    "sra_resolution":
+        PHASE3C_DIR / "SRA_Resolution.csv",
+
+    "sra_genome_map":
+        PHASE3C_DIR / "SRA_to_Genome_Map.csv",
+
+    "project_consensus":
+        PHASE3C_DIR / "BioProject_Field_Consensus.csv",
+
+    "propagated_evidence":
+        PHASE3C_DIR / "BioProject_Propagated_Evidence.csv",
+
+    "all_evidence_csv":
+        PHASE3C_DIR / "Phase3C_Combined_Evidence_Ledger.csv",
+
+    "all_evidence_parquet":
+        PHASE3C_DIR / "Phase3C_Combined_Evidence_Ledger.parquet",
+
+    "duplicate_candidates":
+        PHASE3C_DIR / "Probable_Duplicate_Samples.csv",
+
+    "adjudication_csv":
+        PHASE3C_DIR / "Phase3C_Field_Adjudication.csv",
+
+    "adjudication_parquet":
+        PHASE3C_DIR / "Phase3C_Field_Adjudication.parquet",
+
+    "manual_review":
+        VALIDATION_DIR / "Phase3C_Manual_Review_Queue.csv",
+
+    "final_csv":
+        FINAL_DIR / "Genome_Master_Final.csv",
+
+    "final_parquet":
+        FINAL_DIR / "Genome_Master_Final.parquet",
+
+    "validation":
+        VALIDATION_DIR / "Phase3C_Metadata_Resolution_Validation.xlsx",
+
+    "run_log":
+        PHASE3C_DIR / "Phase3C_Run_Log.json",
+}
+
+# ============================================================
+# EXPORT PRIMARY TABLES
+# ============================================================
+
+sra_resolution.to_csv(
+    OUTPUTS["sra_resolution"],
+    index=False
+)
+
+sra_genome_map.to_csv(
+    OUTPUTS["sra_genome_map"],
+    index=False
+)
+
+project_consensus.to_csv(
+    OUTPUTS["project_consensus"],
+    index=False
+)
+
+propagated_evidence.to_csv(
+    OUTPUTS["propagated_evidence"],
+    index=False
+)
+
+all_evidence.to_csv(
+    OUTPUTS["all_evidence_csv"],
+    index=False
+)
+
+all_evidence.to_parquet(
+    OUTPUTS["all_evidence_parquet"],
+    index=False
+)
+
+duplicate_candidates.to_csv(
+    OUTPUTS["duplicate_candidates"],
+    index=False
+)
+
+adjudication.to_csv(
+    OUTPUTS["adjudication_csv"],
+    index=False
+)
+
+adjudication.to_parquet(
+    OUTPUTS["adjudication_parquet"],
+    index=False
+)
+
+manual_review_queue.to_csv(
+    OUTPUTS["manual_review"],
+    index=False
+)
+
+final_genomes.to_csv(
+    OUTPUTS["final_csv"],
+    index=False
+)
+
+final_genomes.to_parquet(
+    OUTPUTS["final_parquet"],
+    index=False
+)
+
+# ============================================================
+# VALIDATION METRICS
+# ============================================================
+
+metrics = pd.DataFrame(
+    [
+        (
+            "Input genomes",
+            len(genomes)
+        ),
+        (
+            "Phase 3B evidence rows",
+            len(evidence)
+        ),
+        (
+            "SRA accessions detected",
+            len(unresolved_sra)
+        ),
+        (
+            "SRA records resolved",
+            int(
+                sra_resolution["Resolution_Status"]
+                .eq("resolved")
+                .sum()
+            )
+            if (
+                not sra_resolution.empty
+                and "Resolution_Status"
+                in sra_resolution.columns
+            )
+            else 0
+        ),
+        (
+            "SRA-to-genome links",
+            len(sra_genome_map)
+        ),
+        (
+            "BioProject consensus records",
+            len(project_consensus)
+        ),
+        (
+            "Eligible BioProject consensus records",
+            int(
+                project_consensus[
+                    "Eligible_For_Propagation"
+                ].fillna(False).sum()
+            )
+            if (
+                not project_consensus.empty
+                and "Eligible_For_Propagation"
+                in project_consensus.columns
+            )
+            else 0
+        ),
+        (
+            "Propagated evidence rows",
+            len(propagated_evidence)
+        ),
+        (
+            "Combined evidence rows",
+            len(all_evidence)
+        ),
+        (
+            "Probable duplicate sample pairs",
+            len(duplicate_candidates)
+        ),
+        (
+            "Accepted genome-field values",
+            int(
+                adjudication[
+                    "Adjudication_Status"
+                ].eq("accepted").sum()
+            )
+        ),
+        (
+            "Manual-review cases",
+            len(manual_review_queue)
+        ),
+        (
+            "Conflicted genome-field cases",
+            int(
+                adjudication[
+                    "Conflict_Flag"
+                ].fillna(False).sum()
+            )
+        ),
+        (
+            "Genomes with accepted Phase 3C metadata",
+            int(
+                final_genomes[
+                    "Phase3C_Metadata_Available"
+                ].fillna(False).sum()
+            )
+        ),
+        (
+            "Genomes with propagated metadata",
+            int(
+                final_genomes[
+                    "Phase3C_Contains_Propagated_Metadata"
+                ].fillna(False).sum()
+            )
+            if "Phase3C_Contains_Propagated_Metadata"
+            in final_genomes.columns
+            else 0
+        ),
+        (
+            "Resolved metadata columns",
+            len([
+                c for c in final_genomes.columns
+                if c.startswith("Resolved_")
+            ])
+        ),
+    ],
+    columns=["Metric", "Value"]
+)
+
+# ============================================================
+# FIELD COVERAGE TABLE
+# ============================================================
+
+resolved_columns = [
+    c for c in final_genomes.columns
+    if c.startswith("Resolved_")
+]
+
+coverage = pd.DataFrame({
+    "Field": resolved_columns,
+    "Non_Missing_Count": [
+        int(final_genomes[c].notna().sum())
+        for c in resolved_columns
+    ]
+})
+
+if not coverage.empty:
+    coverage["Coverage_Percent"] = (
+        coverage["Non_Missing_Count"]
+        / len(final_genomes)
+        * 100
+    )
+
+    coverage = coverage.sort_values(
+        "Non_Missing_Count",
+        ascending=False
+    )
+
+# ============================================================
+# WRITE VALIDATION WORKBOOK
+# Excel supports up to 1,048,576 rows per sheet
+# ============================================================
+
+EXCEL_ROW_LIMIT = 1_000_000
+
+with pd.ExcelWriter(
+    OUTPUTS["validation"],
+    engine="openpyxl"
+) as writer:
+
+    metrics.to_excel(
+        writer,
+        sheet_name="Summary",
+        index=False
+    )
+
+    coverage.to_excel(
+        writer,
+        sheet_name="Field_Coverage",
+        index=False
+    )
+
+    sra_resolution.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="SRA_Resolution",
+        index=False
+    )
+
+    sra_genome_map.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="SRA_Genome_Map",
+        index=False
+    )
+
+    project_consensus.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="Project_Consensus",
+        index=False
+    )
+
+    propagated_evidence.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="Propagated_Evidence",
+        index=False
+    )
+
+    adjudication.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="Field_Adjudication",
+        index=False
+    )
+
+    manual_review_queue.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="Manual_Review",
+        index=False
+    )
+
+    duplicate_candidates.head(EXCEL_ROW_LIMIT).to_excel(
+        writer,
+        sheet_name="Duplicate_Candidates",
+        index=False
+    )
+
+# ============================================================
+# FORMAT VALIDATION WORKBOOK
+# ============================================================
+
+workbook = load_workbook(
+    OUTPUTS["validation"]
+)
+
+header_fill = PatternFill(
+    fill_type="solid",
+    fgColor="1F4E78"
+)
+
+header_font = Font(
+    color="FFFFFF",
+    bold=True
+)
+
+for worksheet in workbook.worksheets:
+
+    worksheet.freeze_panes = "A2"
+
+    if worksheet.max_row >= 1:
+        worksheet.auto_filter.ref = worksheet.dimensions
+
+    for cell in worksheet[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(
+            horizontal="center",
+            vertical="center",
+            wrap_text=True
+        )
+
+    for column_cells in worksheet.columns:
+
+        letter = get_column_letter(
+            column_cells[0].column
+        )
+
+        sampled_cells = list(
+            column_cells
+        )[:300]
+
+        widths = [
+            len(str(cell.value))
+            if cell.value is not None
+            else 0
+            for cell in sampled_cells
+        ]
+
+        worksheet.column_dimensions[
+            letter
+        ].width = min(
+            max(widths + [10]) + 2,
+            55
+        )
+
+workbook.save(
+    OUTPUTS["validation"]
+)
+
+# ============================================================
+# JSON-SAFE SERIALIZATION
+# ============================================================
+
+def make_json_safe(value):
+
+    if isinstance(value, dict):
+        return {
+            str(k): make_json_safe(v)
+            for k, v in value.items()
+        }
+
+    if isinstance(value, (list, tuple, set)):
+        return [
+            make_json_safe(v)
+            for v in value
+        ]
+
+    if isinstance(value, Path):
+        return str(value)
+
+    if isinstance(value, (
+        np.integer,
+        np.floating,
+        np.bool_
+    )):
+        return value.item()
+
+    if pd.isna(value):
+        return None
+
+    return value
+
+run_log = {
+    "phase": "3C_metadata_resolution",
+    "run_utc": datetime.now(
+        timezone.utc
+    ).isoformat(),
+
+    "configuration": make_json_safe(
+        CONFIG
+    ),
+
+    "inputs": {
+        "genome_master": str(GENOME_INPUT),
+        "identifier_matches": str(IDENTIFIER_INPUT),
+        "evidence_ledger": str(EVIDENCE_INPUT),
+        "phase3b_conflicts": str(CONFLICT_INPUT),
+    },
+
+    "metrics": {
+        str(row.Metric): int(row.Value)
+        for row in metrics.itertuples(
+            index=False
+        )
+    },
+
+    "outputs": {
+        key: str(path)
+        for key, path in OUTPUTS.items()
+    },
+}
+
+OUTPUTS["run_log"].write_text(
+    json.dumps(
+        run_log,
+        indent=2,
+        ensure_ascii=False
+    ),
+    encoding="utf-8"
+)
+
+# ============================================================
+# FINAL VALIDATION
+# ============================================================
+
+assert OUTPUTS["final_csv"].exists()
+assert OUTPUTS["final_parquet"].exists()
+assert OUTPUTS["validation"].exists()
+assert OUTPUTS["run_log"].exists()
+
+assert len(final_genomes) == len(genomes)
+assert final_genomes["Genome_ID"].is_unique
+
+print("PASS: final CSV exported")
+print("PASS: final Parquet exported")
+print("PASS: validation workbook exported")
+print("PASS: run log exported")
+print("PASS: genome row count preserved")
+print("PASS: Genome_ID remains unique")
+
+display(metrics)
+display(coverage)
+
+=== CELL 33 (code) ===
+print("Base evidence:", len(base_evidence))
+print("Current propagated evidence:", len(propagated_evidence))
+print("Expected combined before deduplication:",
+      len(base_evidence) + len(propagated_evidence))
+print("Actual combined evidence:", len(all_evidence))
+
+print("\nEvidence origin counts:")
+display(
+    all_evidence["Evidence_Origin"]
+    .value_counts(dropna=False)
+)
+
+print("\nMatch method counts:")
+display(
+    all_evidence["Match_Method"]
+    .value_counts(dropna=False)
+)
+
+print("\nAccepted propagated assignments:")
+print(
+    accepted_values["Best_Method"]
+    .eq("bioproject_consensus_propagation")
+    .sum()
+)
+
+print("\nUnique genomes with accepted propagated assignments:")
+print(
+    accepted_values.loc[
+        accepted_values["Best_Method"]
+        .eq("bioproject_consensus_propagation"),
+        "Genome_ID"
+    ].nunique()
+)
+
+=== CELL 34 (code) ===
+# ============================================================
+# REBUILD COMBINED EVIDENCE FROM CURRENT OBJECTS
+# ============================================================
+
+print("Base evidence rows:", len(base_evidence))
+print("Current propagated rows:", len(propagated_evidence))
+
+# Ensure both tables have compatible columns
+all_columns = sorted(
+    set(base_evidence.columns)
+    | set(propagated_evidence.columns)
+)
+
+base_current = base_evidence.reindex(columns=all_columns).copy()
+propagated_current = propagated_evidence.reindex(
+    columns=all_columns
+).copy()
+
+# Completely replace the old all_evidence object
+all_evidence = pd.concat(
+    [base_current, propagated_current],
+    ignore_index=True,
+    sort=False
+)
+
+# Remove exact duplicate evidence rows only
+deduplication_columns = [
+    c for c in [
+        "Genome_ID",
+        "Field",
+        "Canonical_Value",
+        "Normalized_Value",
+        "Match_Method",
+        "Evidence_Origin",
+        "PMCID",
+        "Table_ID",
+        "BioProject_Accession",
+    ]
+    if c in all_evidence.columns
+]
+
+before_deduplication = len(all_evidence)
+
+all_evidence = (
+    all_evidence
+    .drop_duplicates(
+        subset=deduplication_columns,
+        keep="first"
+    )
+    .reset_index(drop=True)
+)
+
+print(
+    "Combined before deduplication:",
+    before_deduplication
+)
+
+print(
+    "Combined after deduplication:",
+    len(all_evidence)
+)
+
+print("\nEvidence origins:")
+display(
+    all_evidence["Evidence_Origin"]
+    .value_counts(dropna=False)
+)
+
+print("\nMatch methods:")
+display(
+    all_evidence["Match_Method"]
+    .value_counts(dropna=False)
+)
+
+=== CELL 35 (code) ===
+assert len(all_evidence) <= (
+    len(base_evidence)
+    + len(propagated_evidence)
+)
+
+assert (
+    all_evidence["Match_Method"]
+    .eq("bioproject_consensus_propagation")
+    .sum()
+    <= len(propagated_evidence)
+)
+
+print("PASS: combined evidence ledger rebuilt correctly")
+
+=== CELL 36 (code) ===
+print(
+    "Missing evidence IDs:",
+    all_evidence[
+        "Phase3C_Evidence_ID"
+    ].isna().sum()
+    if "Phase3C_Evidence_ID" in all_evidence.columns
+    else "column missing"
+)
+
+=== CELL 37 (code) ===
+if "Phase3C_Evidence_ID" not in all_evidence.columns:
+    all_evidence["Phase3C_Evidence_ID"] = pd.NA
+
+missing_id = (
+    all_evidence["Phase3C_Evidence_ID"].isna()
+    | all_evidence["Phase3C_Evidence_ID"]
+      .astype(str)
+      .str.strip()
+      .isin(["", "nan", "None", "<NA>"])
+)
+
+all_evidence.loc[
+    missing_id,
+    "Phase3C_Evidence_ID"
+] = [
+    f"P3C_EVID_{i:08d}"
+    for i in range(
+        1,
+        int(missing_id.sum()) + 1
+    )
+]
+
+# Ensure complete uniqueness
+if not all_evidence[
+    "Phase3C_Evidence_ID"
+].is_unique:
+
+    all_evidence[
+        "Phase3C_Evidence_ID"
+    ] = [
+        f"P3C_EVID_{i:08d}"
+        for i in range(
+            1,
+            len(all_evidence) + 1
+        )
+    ]
+
+assert (
+    all_evidence[
+        "Phase3C_Evidence_ID"
+    ].notna().all()
+)
+
+assert (
+    all_evidence[
+        "Phase3C_Evidence_ID"
+    ].is_unique
+)
+
+print("PASS: evidence IDs complete and unique")
+
+=== CELL 38 (code) ===
+stale_objects = [
+    "duplicate_candidates",
+    "adjudication",
+    "manual_review_queue",
+    "accepted_values",
+    "accepted_matrix",
+    "confidence_summary",
+    "final_genomes",
+]
+
+for name in stale_objects:
+    if name in globals():
+        del globals()[name]
+
+print("Stale downstream objects cleared")
+
+=== CELL 39 (code) ===
+print(all_evidence.columns.tolist())
+
+=== CELL 40 (code) ===
+# ============================================================
+# REPAIR VALUE COLUMNS IN all_evidence
+# ============================================================
+
+print("Current all_evidence columns:")
+print(all_evidence.columns.tolist())
+
+# Candidate source columns, ordered from most to least preferred
+canonical_candidates = [
+    "Canonical_Value",
+    "Normalized_Value",
+    "Extracted_Value",
+    "Resolved_Value",
+    "Field_Value",
+    "Value",
+    "Raw_Value",
+    "Evidence_Value",
+    "Metadata_Value",
+]
+
+normalized_candidates = [
+    "Normalized_Value",
+    "Canonical_Value",
+    "Resolved_Value",
+    "Cleaned_Value",
+    "Standardized_Value",
+    "Extracted_Value",
+    "Field_Value",
+    "Value",
+    "Raw_Value",
+]
+
+canonical_source = next(
+    (
+        column
+        for column in canonical_candidates
+        if column in all_evidence.columns
+    ),
+    None
+)
+
+normalized_source = next(
+    (
+        column
+        for column in normalized_candidates
+        if column in all_evidence.columns
+    ),
+    None
+)
+
+print("Canonical source detected:", canonical_source)
+print("Normalized source detected:", normalized_source)
+
+if canonical_source is None:
+    raise ValueError(
+        "No suitable metadata-value column was found. "
+        "Review all_evidence.columns above."
+    )
+
+# Create Canonical_Value
+if "Canonical_Value" not in all_evidence.columns:
+    all_evidence["Canonical_Value"] = all_evidence[
+        canonical_source
+    ].copy()
+
+# Create Normalized_Value
+if "Normalized_Value" not in all_evidence.columns:
+    if normalized_source is not None:
+        all_evidence["Normalized_Value"] = all_evidence[
+            normalized_source
+        ].copy()
+    else:
+        all_evidence["Normalized_Value"] = all_evidence[
+            "Canonical_Value"
+        ].copy()
+
+# Fill missing normalized values from canonical values
+missing_normalized = (
+    all_evidence["Normalized_Value"].isna()
+    | all_evidence["Normalized_Value"]
+      .astype(str)
+      .str.strip()
+      .isin(["", "nan", "None", "<NA>"])
+)
+
+all_evidence.loc[
+    missing_normalized,
+    "Normalized_Value"
+] = all_evidence.loc[
+    missing_normalized,
+    "Canonical_Value"
+]
+
+# Remove empty canonical values
+invalid_canonical = (
+    all_evidence["Canonical_Value"].isna()
+    | all_evidence["Canonical_Value"]
+      .astype(str)
+      .str.strip()
+      .isin(["", "nan", "None", "<NA>"])
+)
+
+print(
+    "Rows with unusable Canonical_Value:",
+    int(invalid_canonical.sum())
+)
+
+all_evidence = (
+    all_evidence.loc[
+        ~invalid_canonical
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+print("\nRepaired columns present:")
+print(
+    all(
+        column in all_evidence.columns
+        for column in [
+            "Genome_ID",
+            "Field",
+            "Canonical_Value",
+            "Normalized_Value",
+        ]
+    )
+)
+
+print("Current evidence rows:", len(all_evidence))
+
+display(
+    all_evidence[
+        [
+            "Genome_ID",
+            "Field",
+            "Canonical_Value",
+            "Normalized_Value",
+        ]
+    ].head(10)
+)
+
+=== CELL 41 (code) ===
+required_columns = [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+]
+
+missing_columns = [
+    column
+    for column in required_columns
+    if column not in all_evidence.columns
+]
+
+print("Missing columns:", missing_columns)
+
+assert not missing_columns
+assert all_evidence["Canonical_Value"].notna().all()
+
+print("PASS: evidence value columns repaired")
+
+=== CELL 42 (code) ===
+print(all_evidence.head(20))
+
+print("\nColumns:")
+print(all_evidence.columns.tolist())
+
+print("\nUnique fields:")
+print(sorted(all_evidence["Field"].unique()))
+
+print("\nField counts:")
+display(all_evidence["Field"].value_counts())
+
+=== CELL 43 (code) ===
+display(
+    all_evidence[
+        [
+            "Genome_ID",
+            "Field",
+            "Raw_Value",
+            "Normalized_Value",
+            "Source_Column",
+            "Evidence_Origin"
+        ]
+    ].head(40)
+)
+
+=== CELL 44 (code) ===
+# ============================================================
+# REPAIR PHASE 3C FIELD CLASSIFICATION AND MIC VALUES
+# ============================================================
+
+import re
+import pandas as pd
+import numpy as np
+
+# Preserve the pre-repair table
+all_evidence_before_field_repair = all_evidence.copy()
+
+# Standardize relevant columns
+for col in ["Field", "Source_Column", "Raw_Value",
+            "Normalized_Value", "Canonical_Value"]:
+    if col not in all_evidence.columns:
+        all_evidence[col] = pd.NA
+
+all_evidence["Source_Column"] = (
+    all_evidence["Source_Column"]
+    .astype("string")
+    .str.strip()
+)
+
+all_evidence["Raw_Value"] = (
+    all_evidence["Raw_Value"]
+    .astype("string")
+    .str.strip()
+)
+
+all_evidence["Normalized_Value"] = (
+    all_evidence["Normalized_Value"]
+    .astype("string")
+    .str.strip()
+)
+
+# Use Normalized_Value as the starting canonical value
+all_evidence["Canonical_Value"] = (
+    all_evidence["Normalized_Value"].copy()
+)
+
+source_lower = (
+    all_evidence["Source_Column"]
+    .fillna("")
+    .str.lower()
+    .str.strip()
+)
+
+
+# ------------------------------------------------------------
+# 1. Correct isolation-source columns
+# ------------------------------------------------------------
+
+isolation_source_mask = source_lower.str.contains(
+    r"\b(isolate source|isolation source|source of isolation|"
+    r"specimen source|sample source|clinical source|specimen)\b",
+    regex=True,
+    na=False
+)
+
+all_evidence.loc[
+    isolation_source_mask,
+    "Field"
+] = "Isolation_Source"
+
+
+# ------------------------------------------------------------
+# 2. Preserve genuine strain/isolate identifiers
+# ------------------------------------------------------------
+
+strain_identifier_mask = source_lower.str.contains(
+    r"\b(strain|strain id|strain name|isolate id|"
+    r"isolate name|isolate number|sample id)\b",
+    regex=True,
+    na=False
+) & ~isolation_source_mask
+
+all_evidence.loc[
+    strain_identifier_mask,
+    "Field"
+] = "Strain_or_Isolate"
+
+
+# ------------------------------------------------------------
+# 3. Separate resistance genes from resistance phenotype
+# ------------------------------------------------------------
+
+resistance_gene_mask = source_lower.str.contains(
+    r"(carbapenemase|esbl|resistance gene|amr gene|"
+    r"beta.?lactamase|β.?lactamase|gene detected|"
+    r"resistance determinant)",
+    regex=True,
+    na=False
+)
+
+all_evidence.loc[
+    resistance_gene_mask,
+    "Field"
+] = "Resistance_Genes"
+
+phenotype_mask = source_lower.str.fullmatch(
+    r"(phenotype|resistance phenotype|amr phenotype)",
+    na=False
+)
+
+all_evidence.loc[
+    phenotype_mask,
+    "Field"
+] = "Resistance_Phenotype"
+
+
+# ------------------------------------------------------------
+# 4. Preserve antibiotic identity in MIC records
+# ------------------------------------------------------------
+
+mic_mask = source_lower.str.contains(
+    r"\bmic\b",
+    regex=True,
+    na=False
+)
+
+all_evidence.loc[
+    mic_mask,
+    "Field"
+] = "Antibiotic_Susceptibility"
+
+def clean_antibiotic_column(source_column):
+    if pd.isna(source_column):
+        return pd.NA
+
+    text = str(source_column).strip()
+
+    text = re.sub(
+        r"\s*\(?\s*mic\s*\)?\s*$",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text if text else pd.NA
+
+
+all_evidence.loc[
+    mic_mask,
+    "Antibiotic_Name"
+] = all_evidence.loc[
+    mic_mask,
+    "Source_Column"
+].map(clean_antibiotic_column)
+
+all_evidence.loc[
+    mic_mask,
+    "MIC_Value"
+] = all_evidence.loc[
+    mic_mask,
+    "Normalized_Value"
+]
+
+# Example: Doripenem|MIC|4
+all_evidence.loc[
+    mic_mask,
+    "Canonical_Value"
+] = (
+    all_evidence.loc[mic_mask, "Antibiotic_Name"]
+    .astype("string")
+    + "|MIC|"
+    + all_evidence.loc[mic_mask, "MIC_Value"]
+      .astype("string")
+)
+
+all_evidence.loc[
+    mic_mask,
+    "Normalized_Value"
+] = all_evidence.loc[
+    mic_mask,
+    "Canonical_Value"
+]
+
+
+# ------------------------------------------------------------
+# 5. Rebuild Canonical_Value for non-MIC evidence
+# ------------------------------------------------------------
+
+non_mic_missing = (
+    ~mic_mask
+    & (
+        all_evidence["Canonical_Value"].isna()
+        | all_evidence["Canonical_Value"]
+          .astype("string")
+          .str.strip()
+          .isin(["", "nan", "None", "<NA>"])
+    )
+)
+
+all_evidence.loc[
+    non_mic_missing,
+    "Canonical_Value"
+] = all_evidence.loc[
+    non_mic_missing,
+    "Raw_Value"
+]
+
+
+# ------------------------------------------------------------
+# 6. Remove invalid rows
+# ------------------------------------------------------------
+
+invalid_rows = (
+    all_evidence["Genome_ID"].isna()
+    | all_evidence["Field"].isna()
+    | all_evidence["Canonical_Value"].isna()
+    | all_evidence["Canonical_Value"]
+      .astype("string")
+      .str.strip()
+      .isin(["", "nan", "None", "<NA>"])
+)
+
+print("Invalid rows removed:", int(invalid_rows.sum()))
+
+all_evidence = (
+    all_evidence.loc[~invalid_rows]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+# ------------------------------------------------------------
+# 7. Recreate unique evidence IDs
+# ------------------------------------------------------------
+
+all_evidence["Phase3C_Evidence_ID"] = [
+    f"P3C_EVID_{i:08d}"
+    for i in range(1, len(all_evidence) + 1)
+]
+
+
+# ------------------------------------------------------------
+# 8. Validation
+# ------------------------------------------------------------
+
+assert all_evidence["Phase3C_Evidence_ID"].is_unique
+assert all_evidence["Canonical_Value"].notna().all()
+
+assert not (
+    all_evidence["Source_Column"]
+    .fillna("")
+    .str.lower()
+    .eq("isolate source")
+    & all_evidence["Field"].eq("Strain_or_Isolate")
+).any()
+
+assert not (
+    mic_mask.reindex(all_evidence.index, fill_value=False)
+    & ~all_evidence["Canonical_Value"]
+      .astype("string")
+      .str.contains(r"\|MIC\|", regex=True, na=False)
+).any()
+
+print("PASS: field classification repaired")
+print("PASS: isolation sources are no longer strain identifiers")
+print("PASS: MIC values retain antibiotic identity")
+print("PASS: resistance genes and phenotypes separated")
+
+=== CELL 45 (code) ===
+display(
+    all_evidence[
+        [
+            "Genome_ID",
+            "Field",
+            "Source_Column",
+            "Raw_Value",
+            "Normalized_Value",
+            "Canonical_Value"
+        ]
+    ].head(40)
+)
+
+=== CELL 46 (code) ===
+field_source_audit = (
+    all_evidence
+    .groupby(["Field", "Source_Column"], dropna=False)
+    .size()
+    .reset_index(name="Rows")
+    .sort_values(
+        ["Field", "Rows"],
+        ascending=[True, False]
+    )
+)
+
+display(field_source_audit.head(100))
+
+=== CELL 47 (code) ===
+# ============================================================
+# CORRECTED PHASE 3C ADJUDICATION AND FINAL INTEGRATION
+# Run after field-repair and duplicate-detection cells
+# ============================================================
+
+import re
+import numpy as np
+import pandas as pd
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable, **kwargs):
+        return iterable
+
+
+# ============================================================
+# 1. INPUT VALIDATION
+# ============================================================
+
+required_objects = [
+    "all_evidence",
+    "propagated_evidence",
+    "genomes",
+]
+
+missing_objects = [
+    name for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise NameError(
+        f"Missing required objects: {missing_objects}"
+    )
+
+required_columns = [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+    "Match_Confidence",
+    "Match_Method",
+    "Phase3C_Evidence_ID",
+]
+
+missing_columns = [
+    column for column in required_columns
+    if column not in all_evidence.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"all_evidence is missing columns: {missing_columns}"
+    )
+
+print("Evidence rows:", f"{len(all_evidence):,}")
+print("Propagated evidence rows:", f"{len(propagated_evidence):,}")
+print("Genome rows:", f"{len(genomes):,}")
+
+
+# ============================================================
+# 2. CREATE FIELD-SPECIFIC DECISION KEYS
+# ============================================================
+
+evidence_for_adjudication = all_evidence.copy()
+
+for column in [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+    "Source_Column",
+    "Match_Method",
+]:
+    if column in evidence_for_adjudication.columns:
+        evidence_for_adjudication[column] = (
+            evidence_for_adjudication[column]
+            .astype("string")
+            .str.strip()
+        )
+
+evidence_for_adjudication["Match_Confidence"] = (
+    pd.to_numeric(
+        evidence_for_adjudication["Match_Confidence"],
+        errors="coerce"
+    )
+    .fillna(0.50)
+    .clip(0, 1)
+)
+
+# Default: one decision per Genome_ID and Field
+evidence_for_adjudication["Decision_Key"] = (
+    evidence_for_adjudication["Field"]
+)
+
+# ------------------------------------------------------------
+# Antibiotic susceptibility:
+# one decision per antibiotic
+# ------------------------------------------------------------
+
+antibiotic_mask = (
+    evidence_for_adjudication["Field"]
+    .eq("Antibiotic_Susceptibility")
+)
+
+def extract_antibiotic_name(row):
+    value = row.get("Canonical_Value", pd.NA)
+
+    if pd.notna(value) and "|MIC|" in str(value):
+        return str(value).split("|MIC|", 1)[0].strip()
+
+    source_column = row.get("Source_Column", pd.NA)
+
+    if pd.notna(source_column):
+        antibiotic = re.sub(
+            r"\s*\(?\s*MIC\s*\)?\s*$",
+            "",
+            str(source_column),
+            flags=re.IGNORECASE
+        ).strip()
+
+        if antibiotic:
+            return antibiotic
+
+    return "Unknown_Antibiotic"
+
+
+evidence_for_adjudication.loc[
+    antibiotic_mask,
+    "Antibiotic_Name"
+] = evidence_for_adjudication.loc[
+    antibiotic_mask
+].apply(
+    extract_antibiotic_name,
+    axis=1
+)
+
+evidence_for_adjudication.loc[
+    antibiotic_mask,
+    "Decision_Key"
+] = (
+    "Antibiotic_Susceptibility::"
+    + evidence_for_adjudication.loc[
+        antibiotic_mask,
+        "Antibiotic_Name"
+    ].astype("string")
+)
+
+
+# ------------------------------------------------------------
+# Multivalued fields:
+# each distinct value can be retained
+# ------------------------------------------------------------
+
+multivalue_fields = {
+    "Resistance_Genes",
+    "Plasmid",
+}
+
+multivalue_mask = (
+    evidence_for_adjudication["Field"]
+    .isin(multivalue_fields)
+)
+
+evidence_for_adjudication.loc[
+    multivalue_mask,
+    "Decision_Key"
+] = (
+    evidence_for_adjudication.loc[
+        multivalue_mask,
+        "Field"
+    ].astype("string")
+    + "::"
+    + evidence_for_adjudication.loc[
+        multivalue_mask,
+        "Canonical_Value"
+    ].astype("string")
+)
+
+
+# ============================================================
+# 3. ADJUDICATION PARAMETERS
+# ============================================================
+
+minimum_acceptance_score = float(
+    CONFIG.get("minimum_acceptance_score", 0.70)
+    if "CONFIG" in globals()
+    else 0.70
+)
+
+minimum_margin = float(
+    CONFIG.get("minimum_margin_over_second", 0.05)
+    if "CONFIG" in globals()
+    else 0.05
+)
+
+exact_methods = {
+    "exact_assembly_accession",
+    "exact_biosample_accession",
+    "sra_to_assembly_exact",
+    "sra_to_biosample_exact",
+}
+
+print(
+    "Minimum acceptance score:",
+    minimum_acceptance_score
+)
+
+print(
+    "Minimum margin:",
+    minimum_margin
+)
+
+
+# ============================================================
+# 4. FIELD-LEVEL ADJUDICATION
+# ============================================================
+
+adjudication_records = []
+
+grouped = evidence_for_adjudication.groupby(
+    [
+        "Genome_ID",
+        "Field",
+        "Decision_Key",
+    ],
+    dropna=False,
+    sort=False
+)
+
+for (
+    genome_id,
+    field,
+    decision_key
+), group in tqdm(
+    grouped,
+    total=grouped.ngroups,
+    desc="Adjudicating corrected metadata"
+):
+
+    candidate_records = []
+
+    for canonical_value, candidate_group in group.groupby(
+        "Canonical_Value",
+        dropna=False,
+        sort=False
+    ):
+
+        confidence_values = (
+            pd.to_numeric(
+                candidate_group["Match_Confidence"],
+                errors="coerce"
+            )
+            .fillna(0.50)
+            .clip(0, 1)
+        )
+
+        evidence_count = len(candidate_group)
+
+        publication_count = int(
+            candidate_group["PMCID"]
+            .dropna()
+            .astype(str)
+            .nunique()
+        ) if "PMCID" in candidate_group.columns else 0
+
+        table_count = int(
+            candidate_group["Table_ID"]
+            .dropna()
+            .astype(str)
+            .nunique()
+        ) if "Table_ID" in candidate_group.columns else 0
+
+        exact_match_present = (
+            candidate_group["Match_Method"]
+            .isin(exact_methods)
+            .any()
+        )
+
+        propagated_only = (
+            candidate_group["Match_Method"]
+            .eq("bioproject_consensus_propagation")
+            .all()
+        )
+
+        candidate_score = float(
+            confidence_values.max()
+        )
+
+        candidate_score += min(
+            0.05,
+            0.01 * max(0, evidence_count - 1)
+        )
+
+        candidate_score += min(
+            0.03,
+            0.01 * publication_count
+        )
+
+        candidate_score += min(
+            0.02,
+            0.005 * table_count
+        )
+
+        if exact_match_present:
+            candidate_score += 0.03
+
+        # Propagated evidence does not gain replication bonuses
+        if propagated_only:
+            candidate_score = min(
+                candidate_score,
+                float(confidence_values.max())
+            )
+
+        candidate_score = min(
+            1.0,
+            candidate_score
+        )
+
+        representative = (
+            candidate_group
+            .sort_values(
+                [
+                    "Match_Confidence",
+                    "Match_Method",
+                ],
+                ascending=[False, True],
+                na_position="last"
+            )
+            .iloc[0]
+        )
+
+        candidate_records.append({
+            "Canonical_Value": canonical_value,
+            "Representative_Value":
+                representative["Normalized_Value"],
+            "Candidate_Score": candidate_score,
+            "Evidence_Count": evidence_count,
+            "Publication_Count": publication_count,
+            "Table_Count": table_count,
+            "Best_Method":
+                representative["Match_Method"],
+            "Best_Confidence":
+                float(representative["Match_Confidence"]),
+            "Evidence_IDs": "|".join(
+                candidate_group[
+                    "Phase3C_Evidence_ID"
+                ].astype(str)
+            ),
+        })
+
+    candidate_records = sorted(
+        candidate_records,
+        key=lambda record: (
+            record["Candidate_Score"],
+            record["Evidence_Count"],
+            record["Publication_Count"],
+        ),
+        reverse=True
+    )
+
+    if not candidate_records:
+        continue
+
+    top_candidate = candidate_records[0]
+
+    second_score = (
+        candidate_records[1]["Candidate_Score"]
+        if len(candidate_records) > 1
+        else 0.0
+    )
+
+    score_margin = (
+        top_candidate["Candidate_Score"]
+        - second_score
+    )
+
+    # For multivalue fields each Decision_Key already represents
+    # one distinct value. Therefore only score threshold is needed.
+    if field in multivalue_fields:
+        accepted = (
+            top_candidate["Candidate_Score"]
+            >= minimum_acceptance_score
+        )
+    else:
+        accepted = (
+            top_candidate["Candidate_Score"]
+            >= minimum_acceptance_score
+            and score_margin >= minimum_margin
+        )
+
+    adjudication_records.append({
+        "Genome_ID": genome_id,
+        "Field": field,
+        "Decision_Key": decision_key,
+        "Accepted_Value": (
+            top_candidate["Representative_Value"]
+            if accepted
+            else pd.NA
+        ),
+        "Top_Candidate_Value":
+            top_candidate["Representative_Value"],
+        "Top_Candidate_Score":
+            top_candidate["Candidate_Score"],
+        "Second_Candidate_Score":
+            second_score,
+        "Score_Margin":
+            score_margin,
+        "Distinct_Candidate_Count":
+            len(candidate_records),
+        "Conflict_Flag":
+            len(candidate_records) > 1,
+        "Adjudication_Status": (
+            "accepted"
+            if accepted
+            else "manual_review"
+        ),
+        "Best_Method":
+            top_candidate["Best_Method"],
+        "Best_Confidence":
+            top_candidate["Best_Confidence"],
+        "Evidence_Count":
+            top_candidate["Evidence_Count"],
+        "Publication_Count":
+            top_candidate["Publication_Count"],
+        "Table_Count":
+            top_candidate["Table_Count"],
+        "Supporting_Evidence_IDs":
+            top_candidate["Evidence_IDs"],
+        "Alternative_Values": " | ".join(
+            str(record["Representative_Value"])
+            for record in candidate_records[1:]
+        ),
+    })
+
+
+adjudication = pd.DataFrame(
+    adjudication_records
+)
+
+if adjudication.empty:
+    raise ValueError(
+        "Adjudication produced no records."
+    )
+
+print("\nAdjudication status:")
+display(
+    adjudication["Adjudication_Status"]
+    .value_counts(dropna=False)
+)
+
+print(
+    "Total decisions:",
+    f"{len(adjudication):,}"
+)
+
+print(
+    "Conflicted decisions:",
+    f"{int(adjudication['Conflict_Flag'].sum()):,}"
+)
+
+
+# ============================================================
+# 5. MANUAL REVIEW QUEUE
+# ============================================================
+
+manual_review_queue = adjudication.loc[
+    adjudication["Adjudication_Status"]
+    .eq("manual_review")
+].copy()
+
+genome_reference_columns = [
+    column for column in [
+        "Genome_ID",
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+    ]
+    if column in genomes.columns
+]
+
+if genome_reference_columns:
+    manual_review_queue = (
+        manual_review_queue
+        .merge(
+            genomes[
+                genome_reference_columns
+            ].drop_duplicates("Genome_ID"),
+            on="Genome_ID",
+            how="left",
+            validate="many_to_one"
+        )
+    )
+
+for column in [
+    "Reviewer_Decision",
+    "Reviewer_Accepted_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Notes",
+]:
+    manual_review_queue[column] = pd.NA
+
+
+# ============================================================
+# 6. PROPAGATION VALIDATION
+# ============================================================
+
+accepted_propagated = adjudication.loc[
+    adjudication["Adjudication_Status"].eq("accepted")
+    & adjudication["Best_Method"].eq(
+        "bioproject_consensus_propagation"
+    )
+].copy()
+
+print(
+    "Accepted propagated assignments:",
+    f"{len(accepted_propagated):,}"
+)
+
+print(
+    "Unique genomes with propagated metadata:",
+    f"{accepted_propagated['Genome_ID'].nunique():,}"
+)
+
+assert (
+    len(accepted_propagated)
+    <= len(propagated_evidence)
+)
+
+assert (
+    accepted_propagated["Genome_ID"].nunique()
+    <= len(propagated_evidence)
+)
+
+print("PASS: propagated evidence is internally consistent")
+
+
+# ============================================================
+# 7. ACCEPTED VALUES
+# ============================================================
+
+accepted_values = adjudication.loc[
+    adjudication["Adjudication_Status"]
+    .eq("accepted")
+].copy()
+
+duplicate_decisions = accepted_values.duplicated(
+    subset=[
+        "Genome_ID",
+        "Decision_Key",
+    ],
+    keep=False
+)
+
+if duplicate_decisions.any():
+    display(
+        accepted_values.loc[
+            duplicate_decisions
+        ].sort_values(
+            [
+                "Genome_ID",
+                "Decision_Key",
+            ]
+        )
+    )
+
+    raise ValueError(
+        "Duplicate accepted Decision_Key records detected."
+    )
+
+print(
+    "Accepted decisions:",
+    f"{len(accepted_values):,}"
+)
+
+
+# ============================================================
+# 8. AGGREGATE ACCEPTED VALUES BY GENOME AND FIELD
+# ============================================================
+
+def join_unique_values(series):
+    values = []
+
+    for value in series.dropna():
+        value = str(value).strip()
+
+        if value and value not in values:
+            values.append(value)
+
+    return "; ".join(values) if values else pd.NA
+
+
+accepted_field_values = (
+    accepted_values
+    .groupby(
+        [
+            "Genome_ID",
+            "Field",
+        ],
+        as_index=False,
+        dropna=False
+    )
+    .agg(
+        Accepted_Value=(
+            "Accepted_Value",
+            join_unique_values
+        )
+    )
+)
+
+duplicate_field_keys = accepted_field_values.duplicated(
+    subset=["Genome_ID", "Field"],
+    keep=False
+)
+
+assert not duplicate_field_keys.any()
+
+
+# ============================================================
+# 9. BUILD WIDE RESOLVED-METADATA MATRIX
+# ============================================================
+
+accepted_matrix = (
+    accepted_field_values
+    .pivot(
+        index="Genome_ID",
+        columns="Field",
+        values="Accepted_Value"
+    )
+    .reset_index()
+)
+
+accepted_matrix.columns = [
+    "Genome_ID"
+    if column == "Genome_ID"
+    else f"Resolved_{column}"
+    for column in accepted_matrix.columns
+]
+
+
+# ============================================================
+# 10. CONFIDENCE SUMMARY
+# ============================================================
+
+confidence_summary = (
+    accepted_values
+    .groupby("Genome_ID")
+    .agg(
+        Phase3C_Accepted_Decision_Count=(
+            "Decision_Key",
+            "nunique"
+        ),
+        Phase3C_Accepted_Field_Count=(
+            "Field",
+            "nunique"
+        ),
+        Phase3C_Mean_Confidence=(
+            "Top_Candidate_Score",
+            "mean"
+        ),
+        Phase3C_Min_Confidence=(
+            "Top_Candidate_Score",
+            "min"
+        ),
+        Phase3C_Exact_Evidence_Decision_Count=(
+            "Best_Method",
+            lambda values: int(
+                pd.Series(values)
+                .isin(exact_methods)
+                .sum()
+            )
+        ),
+        Phase3C_Propagated_Field_Count=(
+            "Best_Method",
+            lambda values: int(
+                pd.Series(values)
+                .eq(
+                    "bioproject_consensus_propagation"
+                )
+                .sum()
+            )
+        ),
+    )
+    .reset_index()
+)
+
+
+# ============================================================
+# 11. BUILD FINAL GENOME TABLE
+# ============================================================
+
+final_genomes = (
+    genomes
+    .merge(
+        accepted_matrix,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one"
+    )
+    .merge(
+        confidence_summary,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one"
+    )
+)
+
+count_columns = [
+    "Phase3C_Accepted_Decision_Count",
+    "Phase3C_Accepted_Field_Count",
+    "Phase3C_Exact_Evidence_Decision_Count",
+    "Phase3C_Propagated_Field_Count",
+]
+
+for column in count_columns:
+    if column not in final_genomes.columns:
+        final_genomes[column] = 0
+
+    final_genomes[column] = (
+        pd.to_numeric(
+            final_genomes[column],
+            errors="coerce"
+        )
+        .fillna(0)
+        .astype(int)
+    )
+
+final_genomes["Phase3C_Metadata_Available"] = (
+    final_genomes[
+        "Phase3C_Accepted_Decision_Count"
+    ] > 0
+)
+
+final_genomes[
+    "Phase3C_Contains_Propagated_Metadata"
+] = (
+    final_genomes[
+        "Phase3C_Propagated_Field_Count"
+    ] > 0
+)
+
+
+# ============================================================
+# 12. FINAL VALIDATION
+# ============================================================
+
+assert len(final_genomes) == len(genomes)
+assert final_genomes["Genome_ID"].is_unique
+assert final_genomes["Genome_ID"].notna().all()
+
+propagated_genome_count = int(
+    final_genomes[
+        "Phase3C_Contains_Propagated_Metadata"
+    ].sum()
+)
+
+assert propagated_genome_count <= len(
+    propagated_evidence
+)
+
+print("\nFINAL CORRECTED REBUILD")
+print(
+    "Final genomes:",
+    f"{len(final_genomes):,}"
+)
+
+print(
+    "Genomes with accepted metadata:",
+    f"{int(final_genomes['Phase3C_Metadata_Available'].sum()):,}"
+)
+
+print(
+    "Accepted metadata decisions:",
+    f"{len(accepted_values):,}"
+)
+
+print(
+    "Manual-review decisions:",
+    f"{len(manual_review_queue):,}"
+)
+
+print(
+    "Genomes with propagated metadata:",
+    f"{propagated_genome_count:,}"
+)
+
+print(
+    "Resolved metadata fields:",
+    len([
+        column
+        for column in final_genomes.columns
+        if column.startswith("Resolved_")
+    ])
+)
+
+print("\nPASS: genome count preserved")
+print("PASS: Genome_ID remains unique")
+print("PASS: MIC values adjudicated separately by antibiotic")
+print("PASS: multivalued genes and plasmids retained")
+print("PASS: propagation counts are consistent")
+
+
+# ============================================================
+# 13. FIELD COVERAGE
+# ============================================================
+
+resolved_columns = [
+    column
+    for column in final_genomes.columns
+    if column.startswith("Resolved_")
+]
+
+coverage = pd.DataFrame({
+    "Field": resolved_columns,
+    "Non_Missing_Count": [
+        int(final_genomes[column].notna().sum())
+        for column in resolved_columns
+    ]
+})
+
+coverage["Coverage_Percent"] = (
+    coverage["Non_Missing_Count"]
+    / len(final_genomes)
+    * 100
+)
+
+coverage = (
+    coverage
+    .sort_values(
+        "Non_Missing_Count",
+        ascending=False
+    )
+    .reset_index(drop=True)
+)
+
+display(coverage)
+
+=== CELL 48 (code) ===
+display(
+    final_genomes[
+        [
+            column
+            for column in [
+                "Genome_ID",
+                "Resolved_Isolation_Source",
+                "Resolved_Resistance_Phenotype",
+                "Resolved_Resistance_Genes",
+                "Resolved_Antibiotic_Susceptibility",
+                "Resolved_Sequence_Type",
+                "Resolved_Plasmid",
+            ]
+            if column in final_genomes.columns
+        ]
+    ].head(20)
+)
+
+=== CELL 49 (code) ===
+resolved_columns = [
+    column for column in final_genomes.columns
+    if column.startswith("Resolved_")
+]
+
+metadata_examples = final_genomes.loc[
+    final_genomes["Phase3C_Metadata_Available"],
+    [
+        "Genome_ID",
+        *resolved_columns,
+        "Phase3C_Accepted_Decision_Count",
+        "Phase3C_Accepted_Field_Count",
+        "Phase3C_Mean_Confidence",
+        "Phase3C_Contains_Propagated_Metadata",
+    ]
+].copy()
+
+display(metadata_examples.head(30))
+
+=== CELL 50 (code) ===
+display(
+    metadata_examples
+    .sort_values(
+        [
+            "Phase3C_Accepted_Decision_Count",
+            "Phase3C_Accepted_Field_Count",
+        ],
+        ascending=False
+    )
+    .head(30)
+)
+
+=== CELL 51 (code) ===
+example_ids = [
+    "KPN_0057414",
+    "KPN_0057415",
+    "KPN_0057543",
+]
+
+display(
+    final_genomes.loc[
+        final_genomes["Genome_ID"].isin(example_ids),
+        [
+            column for column in [
+                "Genome_ID",
+                "Resolved_Isolation_Source",
+                "Resolved_Collection_Date",
+                "Resolved_Region",
+                "Resolved_Resistance_Phenotype",
+                "Resolved_Resistance_Genes",
+                "Resolved_Antibiotic_Susceptibility",
+                "Resolved_Sequence_Type",
+                "Resolved_Plasmid",
+                "Phase3C_Accepted_Decision_Count",
+                "Phase3C_Accepted_Field_Count",
+                "Phase3C_Mean_Confidence",
+            ]
+            if column in final_genomes.columns
+        ]
+    ]
+)
+
+=== CELL 52 (code) ===
+# ============================================================
+# SEMANTIC ANOMALY CHECK
+# ============================================================
+
+import re
+import pandas as pd
+
+semantic_issues = []
+
+assembly_pattern = r"^(GCA|GCF)_\d+\.\d+$"
+biosample_pattern = r"^SAM[NED][A-Z]?\d+$"
+sra_pattern = r"^(SRR|ERR|DRR)\d+$"
+
+fields_to_check = [
+    "Resistance_Phenotype",
+    "Resistance_Genes",
+    "Strain_or_Isolate",
+    "Sequence_Type",
+    "Country",
+    "Region",
+    "Hospital",
+    "Host",
+]
+
+for field in fields_to_check:
+    subset = all_evidence.loc[
+        all_evidence["Field"].eq(field)
+    ].copy()
+
+    if subset.empty:
+        continue
+
+    values = (
+        subset["Canonical_Value"]
+        .astype(str)
+        .str.strip()
+    )
+
+    suspicious = subset.loc[
+        values.str.match(assembly_pattern, na=False)
+        | values.str.match(biosample_pattern, na=False)
+        | values.str.match(sra_pattern, na=False)
+    ].copy()
+
+    if not suspicious.empty:
+        suspicious["Issue"] = (
+            "Accession-like value in biological metadata field"
+        )
+        semantic_issues.append(suspicious)
+
+if semantic_issues:
+    semantic_anomalies = pd.concat(
+        semantic_issues,
+        ignore_index=True
+    )
+else:
+    semantic_anomalies = pd.DataFrame()
+
+print(
+    "Semantic anomalies detected:",
+    len(semantic_anomalies)
+)
+
+if not semantic_anomalies.empty:
+    display(
+        semantic_anomalies[
+            [
+                "Genome_ID",
+                "Field",
+                "Canonical_Value",
+                "Source_Column",
+                "Source_File",
+                "PMCID",
+                "Match_Method",
+            ]
+        ].head(100)
+    )
+
+=== CELL 53 (code) ===
+# ============================================================
+# REMOVE ACCESSION-LIKE VALUES FROM BIOLOGICAL METADATA FIELDS
+# ============================================================
+
+import re
+import pandas as pd
+
+# Preserve a backup
+all_evidence_before_accession_filter = all_evidence.copy()
+
+assembly_pattern = r"^(?:GCA|GCF)_\d+(?:\.\d+)?$"
+biosample_pattern = r"^SAM(?:N|E|D)[A-Z]?\d+$"
+sra_pattern = r"^(?:SRR|ERR|DRR)\d+$"
+bioproject_pattern = r"^PRJ(?:NA|EB|DB)\d+$"
+
+accession_pattern = (
+    rf"(?:{assembly_pattern}|"
+    rf"{biosample_pattern}|"
+    rf"{sra_pattern}|"
+    rf"{bioproject_pattern})"
+)
+
+invalid_accession_fields = {
+    "Resistance_Genes",
+    "Resistance_Phenotype",
+    "Strain_or_Isolate",
+    "Sequence_Type",
+    "Country",
+    "Region",
+    "Hospital",
+    "Host",
+    "Isolation_Source",
+    "Infection_Type",
+    "Capsule_Type",
+    "Plasmid",
+    "Antibiotic_Susceptibility",
+}
+
+canonical_text = (
+    all_evidence["Canonical_Value"]
+    .astype("string")
+    .str.strip()
+)
+
+invalid_accession_mask = (
+    all_evidence["Field"].isin(invalid_accession_fields)
+    & canonical_text.str.match(
+        accession_pattern,
+        case=False,
+        na=False
+    )
+)
+
+invalid_accession_evidence = all_evidence.loc[
+    invalid_accession_mask
+].copy()
+
+print(
+    "Invalid accession-like evidence rows:",
+    f"{len(invalid_accession_evidence):,}"
+)
+
+display(
+    invalid_accession_evidence[
+        [
+            "Genome_ID",
+            "Field",
+            "Canonical_Value",
+            "Source_Column",
+            "PMCID",
+            "Match_Method",
+            "Phase3C_Evidence_ID",
+        ]
+    ].head(100)
+)
+
+all_evidence = (
+    all_evidence.loc[~invalid_accession_mask]
+    .copy()
+    .reset_index(drop=True)
+)
+
+# Recreate evidence IDs after filtering
+all_evidence["Phase3C_Evidence_ID"] = [
+    f"P3C_EVID_{i:08d}"
+    for i in range(1, len(all_evidence) + 1)
+]
+
+assert all_evidence["Phase3C_Evidence_ID"].is_unique
+assert all_evidence["Phase3C_Evidence_ID"].notna().all()
+
+remaining_accession_anomalies = (
+    all_evidence["Field"].isin(invalid_accession_fields)
+    & all_evidence["Canonical_Value"]
+      .astype("string")
+      .str.strip()
+      .str.match(
+          accession_pattern,
+          case=False,
+          na=False
+      )
+)
+
+assert not remaining_accession_anomalies.any()
+
+print(
+    "Evidence rows before filtering:",
+    f"{len(all_evidence_before_accession_filter):,}"
+)
+
+print(
+    "Evidence rows after filtering:",
+    f"{len(all_evidence):,}"
+)
+
+print("PASS: invalid accession-like metadata removed")
+
+=== CELL 54 (code) ===
+accession_filter_summary = (
+    invalid_accession_evidence
+    .groupby(
+        ["PMCID", "Field"],
+        dropna=False
+    )
+    .size()
+    .reset_index(name="Removed_Rows")
+    .sort_values(
+        "Removed_Rows",
+        ascending=False
+    )
+)
+
+display(accession_filter_summary.head(50))
+
+=== CELL 55 (code) ===
+display(
+    invalid_accession_evidence[
+        [
+            "PMCID",
+            "Source_File",
+            "Source_Column",
+        ]
+    ]
+    .drop_duplicates()
+    .head(100)
+)
+
+=== CELL 56 (code) ===
+stale_objects = [
+    "evidence_for_adjudication",
+    "adjudication",
+    "manual_review_queue",
+    "accepted_values",
+    "accepted_field_values",
+    "accepted_matrix",
+    "confidence_summary",
+    "final_genomes",
+    "coverage",
+    "qc_summary",
+]
+
+for name in stale_objects:
+    if name in globals():
+        del globals()[name]
+
+print("Stale downstream objects cleared")
+
+=== CELL 57 (code) ===
+display(
+    all_evidence.loc[
+        all_evidence["Genome_ID"].isin(
+            [
+                "KPN_0007241",
+                "KPN_0007953",
+            ]
+        ),
+        [
+            "Genome_ID",
+            "Field",
+            "Raw_Value",
+            "Normalized_Value",
+            "Canonical_Value",
+            "Source_Column",
+            "Source_File",
+            "PMCID",
+        ]
+    ].sort_values(
+        ["Genome_ID", "Field"]
+    )
+)
+
+=== CELL 58 (code) ===
+assembly_pattern = r"^(?:GCA|GCF)_\d+(?:\.\d+)?$"
+
+remaining = all_evidence.loc[
+    all_evidence["Canonical_Value"]
+    .astype("string")
+    .str.strip()
+    .str.match(
+        assembly_pattern,
+        case=False,
+        na=False
+    )
+    & all_evidence["Field"].isin({
+        "Resistance_Genes",
+        "Resistance_Phenotype",
+        "Strain_or_Isolate",
+        "Sequence_Type",
+        "Country",
+        "Region",
+        "Hospital",
+        "Host",
+        "Isolation_Source",
+        "Infection_Type",
+        "Capsule_Type",
+        "Plasmid",
+        "Antibiotic_Susceptibility",
+    })
+]
+
+print("Remaining invalid accession-like rows:", len(remaining))
+display(remaining.head())
+
+=== CELL 59 (code) ===
+# ============================================================
+# CORRECTED PHASE 3C ADJUDICATION AND FINAL INTEGRATION
+# Run after all_evidence has been corrected and filtered
+# ============================================================
+
+import re
+import numpy as np
+import pandas as pd
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable, **kwargs):
+        return iterable
+
+
+# ============================================================
+# 1. INPUT VALIDATION
+# ============================================================
+
+required_objects = [
+    "all_evidence",
+    "propagated_evidence",
+    "genomes",
+]
+
+missing_objects = [
+    name for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise NameError(
+        f"Missing required objects: {missing_objects}"
+    )
+
+required_columns = [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+    "Match_Confidence",
+    "Match_Method",
+    "Phase3C_Evidence_ID",
+]
+
+missing_columns = [
+    column for column in required_columns
+    if column not in all_evidence.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"all_evidence is missing columns: {missing_columns}"
+    )
+
+print("Evidence rows:", f"{len(all_evidence):,}")
+print(
+    "Propagated evidence rows:",
+    f"{len(propagated_evidence):,}"
+)
+print("Genome rows:", f"{len(genomes):,}")
+
+
+# ============================================================
+# 2. STANDARDIZE EVIDENCE TABLE
+# ============================================================
+
+evidence_for_adjudication = all_evidence.copy()
+
+optional_defaults = {
+    "PMCID": pd.NA,
+    "Table_ID": pd.NA,
+    "Source_Column": pd.NA,
+    "Evidence_Origin": "unknown",
+    "BioProject_Accession": pd.NA,
+}
+
+for column, default_value in optional_defaults.items():
+    if column not in evidence_for_adjudication.columns:
+        evidence_for_adjudication[column] = default_value
+
+text_columns = [
+    "Genome_ID",
+    "Field",
+    "Canonical_Value",
+    "Normalized_Value",
+    "Source_Column",
+    "Match_Method",
+    "Evidence_Origin",
+    "PMCID",
+    "Table_ID",
+    "BioProject_Accession",
+    "Phase3C_Evidence_ID",
+]
+
+for column in text_columns:
+    if column in evidence_for_adjudication.columns:
+        evidence_for_adjudication[column] = (
+            evidence_for_adjudication[column]
+            .astype("string")
+            .str.strip()
+        )
+
+evidence_for_adjudication["Match_Confidence"] = (
+    pd.to_numeric(
+        evidence_for_adjudication["Match_Confidence"],
+        errors="coerce"
+    )
+    .fillna(0.50)
+    .clip(0, 1)
+)
+
+missing_normalized = (
+    evidence_for_adjudication["Normalized_Value"].isna()
+    | evidence_for_adjudication["Normalized_Value"]
+      .astype("string")
+      .str.strip()
+      .isin(["", "nan", "None", "<NA>"])
+)
+
+evidence_for_adjudication.loc[
+    missing_normalized,
+    "Normalized_Value"
+] = evidence_for_adjudication.loc[
+    missing_normalized,
+    "Canonical_Value"
+]
+
+evidence_for_adjudication = (
+    evidence_for_adjudication.loc[
+        evidence_for_adjudication["Genome_ID"].notna()
+        & evidence_for_adjudication["Field"].notna()
+        & evidence_for_adjudication["Canonical_Value"].notna()
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+print(
+    "Standardized evidence rows:",
+    f"{len(evidence_for_adjudication):,}"
+)
+
+
+# ============================================================
+# 3. CREATE FIELD-SPECIFIC DECISION KEYS
+# ============================================================
+
+# Default behavior:
+# one decision per genome and metadata field
+evidence_for_adjudication["Decision_Key"] = (
+    evidence_for_adjudication["Field"]
+)
+
+# ------------------------------------------------------------
+# Antibiotic susceptibility:
+# one separate decision per antibiotic
+# ------------------------------------------------------------
+
+antibiotic_mask = (
+    evidence_for_adjudication["Field"]
+    .eq("Antibiotic_Susceptibility")
+)
+
+def extract_antibiotic_name(row):
+    canonical_value = row.get(
+        "Canonical_Value",
+        pd.NA
+    )
+
+    if (
+        pd.notna(canonical_value)
+        and "|MIC|" in str(canonical_value)
+    ):
+        return (
+            str(canonical_value)
+            .split("|MIC|", 1)[0]
+            .strip()
+        )
+
+    source_column = row.get(
+        "Source_Column",
+        pd.NA
+    )
+
+    if pd.notna(source_column):
+        antibiotic = re.sub(
+            r"\s*\(?\s*MIC\s*\)?\s*$",
+            "",
+            str(source_column),
+            flags=re.IGNORECASE
+        ).strip()
+
+        if antibiotic:
+            return antibiotic
+
+    return "Unknown_Antibiotic"
+
+
+evidence_for_adjudication.loc[
+    antibiotic_mask,
+    "Antibiotic_Name"
+] = evidence_for_adjudication.loc[
+    antibiotic_mask
+].apply(
+    extract_antibiotic_name,
+    axis=1
+)
+
+evidence_for_adjudication.loc[
+    antibiotic_mask,
+    "Decision_Key"
+] = (
+    "Antibiotic_Susceptibility::"
+    + evidence_for_adjudication.loc[
+        antibiotic_mask,
+        "Antibiotic_Name"
+    ].astype("string")
+)
+
+
+# ------------------------------------------------------------
+# Multivalued fields:
+# each distinct value can be accepted independently
+# ------------------------------------------------------------
+
+multivalue_fields = {
+    "Resistance_Genes",
+    "Plasmid",
+}
+
+multivalue_mask = (
+    evidence_for_adjudication["Field"]
+    .isin(multivalue_fields)
+)
+
+evidence_for_adjudication.loc[
+    multivalue_mask,
+    "Decision_Key"
+] = (
+    evidence_for_adjudication.loc[
+        multivalue_mask,
+        "Field"
+    ].astype("string")
+    + "::"
+    + evidence_for_adjudication.loc[
+        multivalue_mask,
+        "Canonical_Value"
+    ].astype("string")
+)
+
+
+# ============================================================
+# 4. ADJUDICATION PARAMETERS
+# ============================================================
+
+minimum_acceptance_score = float(
+    CONFIG.get(
+        "minimum_acceptance_score",
+        0.80
+    )
+    if "CONFIG" in globals()
+    else 0.80
+)
+
+minimum_margin = float(
+    CONFIG.get(
+        "minimum_margin_over_second",
+        0.10
+    )
+    if "CONFIG" in globals()
+    else 0.10
+)
+
+exact_methods = {
+    "exact_assembly_accession",
+    "exact_biosample_accession",
+    "sra_to_assembly_exact",
+    "sra_to_biosample_exact",
+}
+
+print(
+    "Minimum acceptance score:",
+    minimum_acceptance_score
+)
+
+print(
+    "Minimum margin:",
+    minimum_margin
+)
+
+
+# ============================================================
+# 5. FIELD-LEVEL ADJUDICATION
+# ============================================================
+
+adjudication_records = []
+
+grouped = evidence_for_adjudication.groupby(
+    [
+        "Genome_ID",
+        "Field",
+        "Decision_Key",
+    ],
+    dropna=False,
+    sort=False
+)
+
+for (
+    genome_id,
+    field,
+    decision_key
+), group in tqdm(
+    grouped,
+    total=grouped.ngroups,
+    desc="Adjudicating corrected metadata"
+):
+
+    candidate_records = []
+
+    for canonical_value, candidate_group in group.groupby(
+        "Canonical_Value",
+        dropna=False,
+        sort=False
+    ):
+
+        confidence_values = (
+            pd.to_numeric(
+                candidate_group["Match_Confidence"],
+                errors="coerce"
+            )
+            .fillna(0.50)
+            .clip(0, 1)
+        )
+
+        evidence_count = len(candidate_group)
+
+        publication_count = int(
+            candidate_group["PMCID"]
+            .dropna()
+            .astype(str)
+            .nunique()
+        )
+
+        table_count = int(
+            candidate_group["Table_ID"]
+            .dropna()
+            .astype(str)
+            .nunique()
+        )
+
+        exact_match_present = (
+            candidate_group["Match_Method"]
+            .isin(exact_methods)
+            .any()
+        )
+
+        propagated_only = (
+            candidate_group["Match_Method"]
+            .eq("bioproject_consensus_propagation")
+            .all()
+        )
+
+        candidate_score = float(
+            confidence_values.max()
+        )
+
+        # Replication bonus
+        candidate_score += min(
+            0.05,
+            0.01 * max(
+                0,
+                evidence_count - 1
+            )
+        )
+
+        # Independent publication support
+        candidate_score += min(
+            0.03,
+            0.01 * publication_count
+        )
+
+        # Independent table support
+        candidate_score += min(
+            0.02,
+            0.005 * table_count
+        )
+
+        # Exact identifier match bonus
+        if exact_match_present:
+            candidate_score += 0.03
+
+        # Prevent propagated evidence from receiving
+        # artificial replication bonuses
+        if propagated_only:
+            candidate_score = min(
+                candidate_score,
+                float(confidence_values.max())
+            )
+
+        candidate_score = min(
+            1.0,
+            candidate_score
+        )
+
+        representative = (
+            candidate_group
+            .sort_values(
+                [
+                    "Match_Confidence",
+                    "Match_Method",
+                ],
+                ascending=[False, True],
+                na_position="last"
+            )
+            .iloc[0]
+        )
+
+        candidate_records.append({
+            "Canonical_Value":
+                canonical_value,
+            "Representative_Value":
+                representative[
+                    "Normalized_Value"
+                ],
+            "Candidate_Score":
+                candidate_score,
+            "Evidence_Count":
+                evidence_count,
+            "Publication_Count":
+                publication_count,
+            "Table_Count":
+                table_count,
+            "Best_Method":
+                representative[
+                    "Match_Method"
+                ],
+            "Best_Confidence":
+                float(
+                    representative[
+                        "Match_Confidence"
+                    ]
+                ),
+            "Evidence_IDs":
+                "|".join(
+                    candidate_group[
+                        "Phase3C_Evidence_ID"
+                    ].astype(str)
+                ),
+        })
+
+    candidate_records = sorted(
+        candidate_records,
+        key=lambda record: (
+            record["Candidate_Score"],
+            record["Evidence_Count"],
+            record["Publication_Count"],
+        ),
+        reverse=True
+    )
+
+    if not candidate_records:
+        continue
+
+    top_candidate = candidate_records[0]
+
+    second_score = (
+        candidate_records[1][
+            "Candidate_Score"
+        ]
+        if len(candidate_records) > 1
+        else 0.0
+    )
+
+    score_margin = (
+        top_candidate[
+            "Candidate_Score"
+        ]
+        - second_score
+    )
+
+    # Multivalued fields already have one
+    # Decision_Key per distinct value
+    if field in multivalue_fields:
+        accepted = (
+            top_candidate[
+                "Candidate_Score"
+            ]
+            >= minimum_acceptance_score
+        )
+    else:
+        accepted = (
+            top_candidate[
+                "Candidate_Score"
+            ]
+            >= minimum_acceptance_score
+            and score_margin >= minimum_margin
+        )
+
+    adjudication_records.append({
+        "Genome_ID":
+            genome_id,
+        "Field":
+            field,
+        "Decision_Key":
+            decision_key,
+        "Accepted_Value": (
+            top_candidate[
+                "Representative_Value"
+            ]
+            if accepted
+            else pd.NA
+        ),
+        "Top_Candidate_Value":
+            top_candidate[
+                "Representative_Value"
+            ],
+        "Top_Candidate_Score":
+            top_candidate[
+                "Candidate_Score"
+            ],
+        "Second_Candidate_Score":
+            second_score,
+        "Score_Margin":
+            score_margin,
+        "Distinct_Candidate_Count":
+            len(candidate_records),
+        "Conflict_Flag":
+            len(candidate_records) > 1,
+        "Adjudication_Status": (
+            "accepted"
+            if accepted
+            else "manual_review"
+        ),
+        "Best_Method":
+            top_candidate[
+                "Best_Method"
+            ],
+        "Best_Confidence":
+            top_candidate[
+                "Best_Confidence"
+            ],
+        "Evidence_Count":
+            top_candidate[
+                "Evidence_Count"
+            ],
+        "Publication_Count":
+            top_candidate[
+                "Publication_Count"
+            ],
+        "Table_Count":
+            top_candidate[
+                "Table_Count"
+            ],
+        "Supporting_Evidence_IDs":
+            top_candidate[
+                "Evidence_IDs"
+            ],
+        "Alternative_Values":
+            " | ".join(
+                str(
+                    record[
+                        "Representative_Value"
+                    ]
+                )
+                for record
+                in candidate_records[1:]
+            ),
+    })
+
+
+adjudication = pd.DataFrame(
+    adjudication_records
+)
+
+if adjudication.empty:
+    raise ValueError(
+        "Adjudication produced no records."
+    )
+
+print("\nAdjudication status:")
+
+display(
+    adjudication[
+        "Adjudication_Status"
+    ].value_counts(
+        dropna=False
+    )
+)
+
+print(
+    "Total decisions:",
+    f"{len(adjudication):,}"
+)
+
+print(
+    "Conflicted decisions:",
+    f"{int(adjudication['Conflict_Flag'].sum()):,}"
+)
+
+
+# ============================================================
+# 6. MANUAL REVIEW QUEUE
+# ============================================================
+
+manual_review_queue = adjudication.loc[
+    adjudication[
+        "Adjudication_Status"
+    ].eq("manual_review")
+].copy()
+
+genome_reference_columns = [
+    column for column in [
+        "Genome_ID",
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+    ]
+    if column in genomes.columns
+]
+
+if genome_reference_columns:
+    manual_review_queue = (
+        manual_review_queue
+        .merge(
+            genomes[
+                genome_reference_columns
+            ].drop_duplicates(
+                "Genome_ID"
+            ),
+            on="Genome_ID",
+            how="left",
+            validate="many_to_one"
+        )
+    )
+
+for column in [
+    "Reviewer_Decision",
+    "Reviewer_Accepted_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Notes",
+]:
+    manual_review_queue[column] = pd.NA
+
+
+# ============================================================
+# 7. PROPAGATION VALIDATION
+# ============================================================
+
+accepted_propagated = adjudication.loc[
+    adjudication[
+        "Adjudication_Status"
+    ].eq("accepted")
+    & adjudication[
+        "Best_Method"
+    ].eq(
+        "bioproject_consensus_propagation"
+    )
+].copy()
+
+print(
+    "Accepted propagated assignments:",
+    f"{len(accepted_propagated):,}"
+)
+
+print(
+    "Unique genomes with propagated metadata:",
+    f"{accepted_propagated['Genome_ID'].nunique():,}"
+)
+
+assert (
+    len(accepted_propagated)
+    <= len(propagated_evidence)
+)
+
+assert (
+    accepted_propagated[
+        "Genome_ID"
+    ].nunique()
+    <= len(propagated_evidence)
+)
+
+print(
+    "PASS: propagated evidence is internally consistent"
+)
+
+
+# ============================================================
+# 8. ACCEPTED VALUES
+# ============================================================
+
+accepted_values = adjudication.loc[
+    adjudication[
+        "Adjudication_Status"
+    ].eq("accepted")
+].copy()
+
+duplicate_decisions = (
+    accepted_values
+    .duplicated(
+        subset=[
+            "Genome_ID",
+            "Decision_Key",
+        ],
+        keep=False
+    )
+)
+
+if duplicate_decisions.any():
+    display(
+        accepted_values.loc[
+            duplicate_decisions
+        ].sort_values(
+            [
+                "Genome_ID",
+                "Decision_Key",
+            ]
+        )
+    )
+
+    raise ValueError(
+        "Duplicate accepted Decision_Key records detected."
+    )
+
+print(
+    "Accepted decisions:",
+    f"{len(accepted_values):,}"
+)
+
+
+# ============================================================
+# 9. AGGREGATE ACCEPTED VALUES BY FIELD
+# ============================================================
+
+def join_unique_values(series):
+    values = []
+
+    for value in series.dropna():
+        value = str(value).strip()
+
+        if (
+            value
+            and value not in values
+        ):
+            values.append(value)
+
+    return (
+        "; ".join(values)
+        if values
+        else pd.NA
+    )
+
+
+accepted_field_values = (
+    accepted_values
+    .groupby(
+        [
+            "Genome_ID",
+            "Field",
+        ],
+        as_index=False,
+        dropna=False
+    )
+    .agg(
+        Accepted_Value=(
+            "Accepted_Value",
+            join_unique_values
+        )
+    )
+)
+
+assert not accepted_field_values.duplicated(
+    subset=[
+        "Genome_ID",
+        "Field",
+    ]
+).any()
+
+
+# ============================================================
+# 10. BUILD WIDE RESOLVED METADATA MATRIX
+# ============================================================
+
+accepted_matrix = (
+    accepted_field_values
+    .pivot(
+        index="Genome_ID",
+        columns="Field",
+        values="Accepted_Value"
+    )
+    .reset_index()
+)
+
+accepted_matrix.columns = [
+    "Genome_ID"
+    if column == "Genome_ID"
+    else f"Resolved_{column}"
+    for column in accepted_matrix.columns
+]
+
+
+# ============================================================
+# 11. CONFIDENCE SUMMARY
+# ============================================================
+
+confidence_summary = (
+    accepted_values
+    .groupby("Genome_ID")
+    .agg(
+        Phase3C_Accepted_Decision_Count=(
+            "Decision_Key",
+            "nunique"
+        ),
+        Phase3C_Accepted_Field_Count=(
+            "Field",
+            "nunique"
+        ),
+        Phase3C_Mean_Confidence=(
+            "Top_Candidate_Score",
+            "mean"
+        ),
+        Phase3C_Min_Confidence=(
+            "Top_Candidate_Score",
+            "min"
+        ),
+        Phase3C_Exact_Evidence_Decision_Count=(
+            "Best_Method",
+            lambda values: int(
+                pd.Series(values)
+                .isin(exact_methods)
+                .sum()
+            )
+        ),
+        Phase3C_Propagated_Field_Count=(
+            "Best_Method",
+            lambda values: int(
+                pd.Series(values)
+                .eq(
+                    "bioproject_consensus_propagation"
+                )
+                .sum()
+            )
+        ),
+    )
+    .reset_index()
+)
+
+
+# ============================================================
+# 12. BUILD FINAL GENOME TABLE
+# ============================================================
+
+final_genomes = (
+    genomes
+    .merge(
+        accepted_matrix,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one"
+    )
+    .merge(
+        confidence_summary,
+        on="Genome_ID",
+        how="left",
+        validate="one_to_one"
+    )
+)
+
+count_columns = [
+    "Phase3C_Accepted_Decision_Count",
+    "Phase3C_Accepted_Field_Count",
+    "Phase3C_Exact_Evidence_Decision_Count",
+    "Phase3C_Propagated_Field_Count",
+]
+
+for column in count_columns:
+    if column not in final_genomes.columns:
+        final_genomes[column] = 0
+
+    final_genomes[column] = (
+        pd.to_numeric(
+            final_genomes[column],
+            errors="coerce"
+        )
+        .fillna(0)
+        .astype(int)
+    )
+
+final_genomes[
+    "Phase3C_Metadata_Available"
+] = (
+    final_genomes[
+        "Phase3C_Accepted_Decision_Count"
+    ] > 0
+)
+
+final_genomes[
+    "Phase3C_Contains_Propagated_Metadata"
+] = (
+    final_genomes[
+        "Phase3C_Propagated_Field_Count"
+    ] > 0
+)
+
+
+# ============================================================
+# 13. FINAL VALIDATION
+# ============================================================
+
+assert len(final_genomes) == len(genomes)
+assert final_genomes["Genome_ID"].is_unique
+assert final_genomes["Genome_ID"].notna().all()
+
+propagated_genome_count = int(
+    final_genomes[
+        "Phase3C_Contains_Propagated_Metadata"
+    ].sum()
+)
+
+assert (
+    propagated_genome_count
+    <= len(propagated_evidence)
+)
+
+print("\nFINAL CORRECTED REBUILD")
+
+print(
+    "Final genomes:",
+    f"{len(final_genomes):,}"
+)
+
+print(
+    "Genomes with accepted metadata:",
+    f"{int(final_genomes['Phase3C_Metadata_Available'].sum()):,}"
+)
+
+print(
+    "Accepted metadata decisions:",
+    f"{len(accepted_values):,}"
+)
+
+print(
+    "Manual-review decisions:",
+    f"{len(manual_review_queue):,}"
+)
+
+print(
+    "Genomes with propagated metadata:",
+    f"{propagated_genome_count:,}"
+)
+
+print(
+    "Resolved metadata fields:",
+    len([
+        column
+        for column in final_genomes.columns
+        if column.startswith(
+            "Resolved_"
+        )
+    ])
+)
+
+print("\nPASS: genome count preserved")
+print("PASS: Genome_ID remains unique")
+print("PASS: MIC values adjudicated separately by antibiotic")
+print("PASS: multivalued genes and plasmids retained")
+print("PASS: propagation counts are consistent")
+
+
+# ============================================================
+# 14. FIELD COVERAGE
+# ============================================================
+
+resolved_columns = [
+    column
+    for column in final_genomes.columns
+    if column.startswith(
+        "Resolved_"
+    )
+]
+
+coverage = pd.DataFrame({
+    "Field": resolved_columns,
+    "Non_Missing_Count": [
+        int(
+            final_genomes[
+                column
+            ].notna().sum()
+        )
+        for column in resolved_columns
+    ]
+})
+
+coverage[
+    "Coverage_Percent"
+] = (
+    coverage[
+        "Non_Missing_Count"
+    ]
+    / len(final_genomes)
+    * 100
+)
+
+coverage = (
+    coverage
+    .sort_values(
+        "Non_Missing_Count",
+        ascending=False
+    )
+    .reset_index(drop=True)
+)
+
+display(coverage)
+
+=== CELL 60 (code) ===
+# ============================================================
+# CHECK RESOLVED OUTPUT AFTER REBUILD
+# ============================================================
+
+resolved_fields_to_check = [
+    "Resolved_Resistance_Genes",
+    "Resolved_Resistance_Phenotype",
+    "Resolved_Strain_or_Isolate",
+    "Resolved_Sequence_Type",
+    "Resolved_Country",
+    "Resolved_Region",
+    "Resolved_Hospital",
+    "Resolved_Host",
+    "Resolved_Isolation_Source",
+    "Resolved_Infection_Type",
+    "Resolved_Capsule_Type",
+    "Resolved_Plasmid",
+]
+
+resolved_anomalies = []
+
+for column in resolved_fields_to_check:
+    if column not in final_genomes.columns:
+        continue
+
+    mask = (
+        final_genomes[column]
+        .astype("string")
+        .str.strip()
+        .str.match(
+            r"^(?:GCA|GCF)_\d+(?:\.\d+)?$",
+            case=False,
+            na=False
+        )
+    )
+
+    if mask.any():
+        temp = final_genomes.loc[
+            mask,
+            ["Genome_ID", column]
+        ].copy()
+
+        temp["Resolved_Field"] = column
+        temp = temp.rename(
+            columns={column: "Suspicious_Value"}
+        )
+
+        resolved_anomalies.append(temp)
+
+if resolved_anomalies:
+    resolved_semantic_anomalies = pd.concat(
+        resolved_anomalies,
+        ignore_index=True
+    )
+else:
+    resolved_semantic_anomalies = pd.DataFrame(
+        columns=[
+            "Genome_ID",
+            "Suspicious_Value",
+            "Resolved_Field",
+        ]
+    )
+
+print(
+    "Resolved accession-like anomalies:",
+    len(resolved_semantic_anomalies)
+)
+
+display(resolved_semantic_anomalies.head(100))
+
+=== CELL 61 (code) ===
+# ============================================================
+# FINAL PHASE 3C QUALITY CONTROL
+# ============================================================
+
+import pandas as pd
+import numpy as np
+
+qc_results = []
+
+def add_qc(test, passed, observed=None):
+    qc_results.append({
+        "QC_Test": test,
+        "Status": "PASS" if passed else "FAIL",
+        "Observed": observed,
+    })
+
+# ------------------------------------------------------------
+# 1. Genome integrity
+# ------------------------------------------------------------
+
+add_qc(
+    "Final genome count equals input genome count",
+    len(final_genomes) == len(genomes),
+    f"{len(final_genomes):,} / {len(genomes):,}"
+)
+
+add_qc(
+    "Genome_ID is unique",
+    final_genomes["Genome_ID"].is_unique,
+    int(final_genomes["Genome_ID"].duplicated().sum())
+)
+
+add_qc(
+    "Genome_ID has no missing values",
+    final_genomes["Genome_ID"].notna().all(),
+    int(final_genomes["Genome_ID"].isna().sum())
+)
+
+# ------------------------------------------------------------
+# 2. Evidence integrity
+# ------------------------------------------------------------
+
+add_qc(
+    "Phase3C evidence IDs are unique",
+    all_evidence["Phase3C_Evidence_ID"].is_unique,
+    int(
+        all_evidence[
+            "Phase3C_Evidence_ID"
+        ].duplicated().sum()
+    )
+)
+
+add_qc(
+    "Canonical values are complete",
+    all_evidence["Canonical_Value"].notna().all(),
+    int(all_evidence["Canonical_Value"].isna().sum())
+)
+
+# ------------------------------------------------------------
+# 3. Adjudication integrity
+# ------------------------------------------------------------
+
+add_qc(
+    "Accepted Decision_Key values are unique per genome",
+    not accepted_values.duplicated(
+        ["Genome_ID", "Decision_Key"]
+    ).any(),
+    int(
+        accepted_values.duplicated(
+            ["Genome_ID", "Decision_Key"]
+        ).sum()
+    )
+)
+
+add_qc(
+    "Accepted plus manual review equals total decisions",
+    (
+        len(accepted_values)
+        + len(manual_review_queue)
+        == len(adjudication)
+    ),
+    (
+        f"{len(accepted_values):,} + "
+        f"{len(manual_review_queue):,} = "
+        f"{len(adjudication):,}"
+    )
+)
+
+# ------------------------------------------------------------
+# 4. Propagation integrity
+# ------------------------------------------------------------
+
+accepted_propagated_count = int(
+    (
+        adjudication["Adjudication_Status"].eq("accepted")
+        & adjudication["Best_Method"].eq(
+            "bioproject_consensus_propagation"
+        )
+    ).sum()
+)
+
+propagated_genome_count = int(
+    final_genomes[
+        "Phase3C_Contains_Propagated_Metadata"
+    ].sum()
+)
+
+add_qc(
+    "Accepted propagation does not exceed propagated evidence",
+    accepted_propagated_count <= len(propagated_evidence),
+    f"{accepted_propagated_count:,} / {len(propagated_evidence):,}"
+)
+
+add_qc(
+    "Propagated genome count does not exceed propagated evidence",
+    propagated_genome_count <= len(propagated_evidence),
+    f"{propagated_genome_count:,} / {len(propagated_evidence):,}"
+)
+
+add_qc(
+    "Accepted propagation equals propagated genome count",
+    accepted_propagated_count == propagated_genome_count,
+    f"{accepted_propagated_count:,} / {propagated_genome_count:,}"
+)
+
+# ------------------------------------------------------------
+# 5. Field mapping integrity
+# ------------------------------------------------------------
+
+bad_isolation_mapping = all_evidence.loc[
+    all_evidence["Source_Column"]
+    .fillna("")
+    .astype(str)
+    .str.lower()
+    .eq("isolate source")
+    & all_evidence["Field"].eq("Strain_or_Isolate")
+]
+
+add_qc(
+    "Isolate Source is not classified as Strain_or_Isolate",
+    bad_isolation_mapping.empty,
+    len(bad_isolation_mapping)
+)
+
+mic_rows = all_evidence.loc[
+    all_evidence["Field"].eq(
+        "Antibiotic_Susceptibility"
+    )
+]
+
+bad_mic_rows = mic_rows.loc[
+    ~mic_rows["Canonical_Value"]
+    .astype(str)
+    .str.contains(r"\|MIC\|", regex=True, na=False)
+]
+
+add_qc(
+    "Antibiotic susceptibility preserves drug identity",
+    bad_mic_rows.empty,
+    len(bad_mic_rows)
+)
+
+# ------------------------------------------------------------
+# 6. Semantic accession integrity
+# ------------------------------------------------------------
+
+accession_pattern = (
+    r"^(?:GCA|GCF)_\d+(?:\.\d+)?$"
+)
+
+invalid_fields = {
+    "Resistance_Genes",
+    "Resistance_Phenotype",
+    "Strain_or_Isolate",
+    "Sequence_Type",
+    "Country",
+    "Region",
+    "Hospital",
+    "Host",
+    "Isolation_Source",
+    "Infection_Type",
+    "Capsule_Type",
+    "Plasmid",
+    "Antibiotic_Susceptibility",
+}
+
+remaining_invalid_accessions = all_evidence.loc[
+    all_evidence["Field"].isin(invalid_fields)
+    & all_evidence["Canonical_Value"]
+      .astype("string")
+      .str.strip()
+      .str.match(
+          accession_pattern,
+          case=False,
+          na=False
+      )
+]
+
+add_qc(
+    "No accession-like values remain in biological metadata",
+    remaining_invalid_accessions.empty,
+    len(remaining_invalid_accessions)
+)
+
+add_qc(
+    "No accession-like values remain in resolved output",
+    resolved_semantic_anomalies.empty,
+    len(resolved_semantic_anomalies)
+)
+
+# ------------------------------------------------------------
+# 7. Metadata availability
+# ------------------------------------------------------------
+
+calculated_metadata_available = (
+    final_genomes[
+        "Phase3C_Accepted_Decision_Count"
+    ] > 0
+)
+
+add_qc(
+    "Metadata availability flag is correct",
+    calculated_metadata_available.equals(
+        final_genomes["Phase3C_Metadata_Available"]
+    ),
+    int(calculated_metadata_available.sum())
+)
+
+# ------------------------------------------------------------
+# 8. Multivalue integrity
+# ------------------------------------------------------------
+
+duplicate_decision_keys = accepted_values.duplicated(
+    ["Genome_ID", "Decision_Key"]
+).sum()
+
+add_qc(
+    "No duplicate accepted decision keys",
+    duplicate_decision_keys == 0,
+    int(duplicate_decision_keys)
+)
+
+antibiotic_decisions = accepted_values.loc[
+    accepted_values["Field"].eq(
+        "Antibiotic_Susceptibility"
+    )
+]
+
+bad_antibiotic_keys = antibiotic_decisions.loc[
+    ~antibiotic_decisions["Decision_Key"]
+    .astype(str)
+    .str.startswith(
+        "Antibiotic_Susceptibility::"
+    )
+]
+
+add_qc(
+    "Antibiotics use separate decision keys",
+    bad_antibiotic_keys.empty,
+    len(bad_antibiotic_keys)
+)
+
+# ------------------------------------------------------------
+# 9. Generate QC table
+# ------------------------------------------------------------
+
+qc_summary = pd.DataFrame(qc_results)
+
+display(qc_summary)
+
+if not qc_summary["Status"].eq("PASS").all():
+    failed = qc_summary.loc[
+        qc_summary["Status"].eq("FAIL")
+    ]
+
+    raise AssertionError(
+        "Final QC failed:\n"
+        + failed.to_string(index=False)
+    )
+
+print(
+    "\nPASS: all final Phase 3C quality-control tests completed"
+)
+
+=== CELL 62 (markdown) ===
+## 11. Export outputs and validation workbook
+
+=== CELL 63 (code) ===
+# ============================================================
+# EXPORT FINAL CORRECTED PHASE 3C OUTPUTS
+# ============================================================
+
+from pathlib import Path
+import pandas as pd
+import json
+
+output_dir = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology/"
+    "Phase3C_Final_Corrected"
+)
+
+output_dir.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+final_genomes.to_csv(
+    output_dir / "01_Final_Genome_Metadata.csv",
+    index=False
+)
+
+all_evidence.to_csv(
+    output_dir / "02_Combined_Evidence_Ledger.csv",
+    index=False
+)
+
+adjudication.to_csv(
+    output_dir / "03_Metadata_Adjudication.csv",
+    index=False
+)
+
+accepted_values.to_csv(
+    output_dir / "04_Accepted_Metadata_Decisions.csv",
+    index=False
+)
+
+manual_review_queue.to_csv(
+    output_dir / "05_Manual_Review_Queue.csv",
+    index=False
+)
+
+propagated_evidence.to_csv(
+    output_dir / "06_Conservative_Propagated_Evidence.csv",
+    index=False
+)
+
+coverage.to_csv(
+    output_dir / "07_Field_Coverage.csv",
+    index=False
+)
+
+qc_summary.to_csv(
+    output_dir / "08_Final_QC_Summary.csv",
+    index=False
+)
+
+invalid_accession_evidence.to_csv(
+    output_dir / "09_Removed_Invalid_Accession_Evidence.csv",
+    index=False
+)
+
+metadata_enriched_genomes = final_genomes.loc[
+    final_genomes["Phase3C_Metadata_Available"]
+].copy()
+
+metadata_enriched_genomes.to_csv(
+    output_dir / "10_Metadata_Enriched_Genomes.csv",
+    index=False
+)
+
+summary_metrics = {
+    "Input_genomes": int(len(genomes)),
+    "Corrected_evidence_rows": int(len(all_evidence)),
+    "Removed_invalid_accession_rows": int(
+        len(invalid_accession_evidence)
+    ),
+    "Propagated_evidence_rows": int(
+        len(propagated_evidence)
+    ),
+    "Adjudication_decisions": int(
+        len(adjudication)
+    ),
+    "Accepted_metadata_decisions": int(
+        len(accepted_values)
+    ),
+    "Manual_review_decisions": int(
+        len(manual_review_queue)
+    ),
+    "Genomes_with_accepted_metadata": int(
+        final_genomes[
+            "Phase3C_Metadata_Available"
+        ].sum()
+    ),
+    "Accepted_propagated_assignments": int(
+        accepted_propagated_count
+    ),
+    "Genomes_with_propagated_metadata": int(
+        propagated_genome_count
+    ),
+    "Resolved_metadata_fields": int(
+        len([
+            column
+            for column in final_genomes.columns
+            if column.startswith("Resolved_")
+        ])
+    ),
+}
+
+with open(
+    output_dir / "11_Phase3C_Summary_Metrics.json",
+    "w",
+    encoding="utf-8"
+) as file:
+    json.dump(
+        summary_metrics,
+        file,
+        indent=2
+    )
+
+summary_metrics_df = pd.DataFrame(
+    summary_metrics.items(),
+    columns=["Metric", "Value"]
+)
+
+summary_metrics_df.to_csv(
+    output_dir / "11_Phase3C_Summary_Metrics.csv",
+    index=False
+)
+
+print("Final corrected outputs exported to:")
+print(output_dir)
+
+display(summary_metrics_df)

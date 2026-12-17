@@ -26,3 +26,26 @@ Attribution: Romen Meitei Lourembam, Nanaocha H. Sharma, Sunil S Thorat, Sarangt
 ## Boundaries
 
 Licenses apply only to rights held by the licensors. Public accession identifiers, third-party data and software, dependencies, reference database materials and other pre-existing third-party rights retain their applicable terms. No endorsement or clinical validity is implied. Other documentation and provenance files are supplied for transparency; no separate open license is asserted for those files. This is a mixed-license repository, not a blanket MIT or CC BY license. Retain these scope notices with redistribution.
+
+
+## NLP v1.1.0 license scope
+
+Approved on 2026-12-17.
+
+MIT applies to eligible original software contributions in:
+
+- nlp/scripts/*.py
+- nlp/historical_source/notebooks/*.ipynb.txt
+- nlp/historical_source/metadata_correction/*.py.txt
+
+CC BY 4.0 applies to eligible original research data
+and figures in:
+
+- nlp/reproduction_inputs/*.csv
+- nlp/tables/*.csv
+- nlp/figures/*
+
+Third-party materials retain their original terms.
+No additional license is granted for other documentation
+or third-party content. The minimized validation inputs
+are not asserted to be fully anonymous.

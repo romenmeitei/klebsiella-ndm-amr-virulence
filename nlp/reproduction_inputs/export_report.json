@@ -1,0 +1,15 @@
+{
+  "phase5d_rows": 450,
+  "phase5f_rows": 450,
+  "shared_pmids": 164,
+  "phase5f_records_with_shared_pmid": 324,
+  "phase5d_pmids": 260,
+  "phase5f_pmids": 245,
+  "record_id_overlap": 0,
+  "source_sha256": {
+    "phase5d": "aa9b5617a3972965c814de243a9278777fef72a25b2e299d07d53faa06031e81",
+    "phase5f": "f50183b0388b33006b57c2cddcc9ca3140211025ad8c57bdd3a9898372923c15",
+    "r1c": "fed03ba2a3f3faaa1f8a3e2539b9309278d374e026a92ced8a2925fb68496e0f"
+  },
+  "scope": "Workbook-derived outcomes and score frequencies; source population sizes are frozen historical reported counts. No text or original identifiers exported."
+}

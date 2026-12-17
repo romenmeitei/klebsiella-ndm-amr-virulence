@@ -1,0 +1,7 @@
+{
+  "status": "PASS",
+  "report_metrics_checked": 12,
+  "table_comparisons": 9,
+  "figure_format_checks": 16,
+  "scope": "Reporting reproduction, not model retraining"
+}

@@ -1,0 +1,3524 @@
+HISTORICAL SOURCE REFERENCE — Phase 05C
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/05C_NLP_Error_Diagnosis_and_Phase4_Refinement.ipynb
+Original staged SHA-256: 097cfa9b997ad395512c5b0eeea56a6c5c92b16e5c05a208f79a7a89237891e5
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 5C — NLP Error Diagnosis and Phase 4 Refinement
+
+**Project:** Global Genomic Epidemiology of *Klebsiella pneumoniae*  
+**Purpose:** Diagnose the Phase 4 NLP failure modes identified in Phase 5B, build a transparent rule-based NLP v3, reprocess the complete publication sentence corpus, quantify apparent development-set improvement, perform component ablation, and generate a **new independent held-out validation workbook**.
+
+## Why Phase 5C is required
+
+Phase 5B showed approximately:
+
+- exact extraction precision: **74.85%**
+- semantic validity: **77.97%**
+- false-positive rate: **22.03%**
+- correction rate: **3.12%**
+
+The weakest categories were especially:
+
+- Geography
+- Host
+- Infection_Status
+- Isolation_Source
+- Transmission_Outbreak
+
+The main error mechanisms were context/scope errors, non-*Klebsiella* organism mentions, generic geography terms, negation/assertion errors, and incomplete normalization.
+
+## Methodological safeguards
+
+1. The completed Phase 5 validation set is treated as the **development/error-analysis set**.
+2. Performance measured on that same set after refinement is reported only as **apparent development performance**.
+3. The notebook creates a **new held-out validation sample from previously unreviewed evidence**.
+4. Final refined NLP performance must be reported from that held-out sample, not from the development set.
+5. Recall/F1 for the extraction engine still require a separately annotated sentence corpus containing missed entities; Phase 5C does not fabricate those metrics.
+
+=== CELL 1 (markdown) ===
+## 1. Install dependencies
+
+=== CELL 2 (code) ===
+%pip install -q pandas numpy scipy scikit-learn statsmodels openpyxl pyarrow matplotlib pycountry
+
+print("Dependencies installed.")
+
+=== CELL 3 (markdown) ===
+## 2. Mount Drive and configure paths
+
+=== CELL 4 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+import json
+import hashlib
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE4_DIR = (
+    PROJECT_ROOT
+    / "Phase4_Publication_NLP_Robust_Final"
+)
+
+PHASE5_DIR = (
+    PROJECT_ROOT
+    / "Phase5_Metadata_Validation_Redesigned_v4"
+)
+
+PHASE5B_DIR = (
+    PROJECT_ROOT
+    / "Phase5B_Statistical_Validation"
+)
+
+PHASE5C_DIR = (
+    PROJECT_ROOT
+    / "Phase5C_NLP_Refinement"
+)
+
+TABLE_DIR = PHASE5C_DIR / "tables"
+FIGURE_DIR = PHASE5C_DIR / "figures"
+REFINED_DIR = PHASE5C_DIR / "refined_phase4"
+HELDOUT_DIR = PHASE5C_DIR / "heldout_validation"
+AUDIT_DIR = PHASE5C_DIR / "audit"
+
+for d in [
+    PHASE5C_DIR,
+    TABLE_DIR,
+    FIGURE_DIR,
+    REFINED_DIR,
+    HELDOUT_DIR,
+    AUDIT_DIR,
+]:
+    d.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+CONFIG = {
+    "random_seed": 20260810,
+
+    # Development gates are diagnostic, not final publication claims.
+    "development_target_semantic_ppv": 0.90,
+    "development_target_max_fp_rate": 0.10,
+
+    # Held-out validation design.
+    "heldout_target_total": 520,
+    "heldout_target_per_category": 40,
+    "heldout_min_per_score_band": 5,
+
+    # Final held-out gates to evaluate after new review.
+    "heldout_target_semantic_ppv": 0.90,
+    "heldout_target_max_fp_rate": 0.10,
+
+    # Refined score thresholds.
+    "high_confidence_threshold": 0.82,
+    "manual_review_threshold": 0.60,
+
+    # Context window within the same document.
+    "context_window_sentences": 1,
+}
+
+print("Phase 5C:", PHASE5C_DIR)
+
+=== CELL 5 (markdown) ===
+## 3. Load Phase 5B ground truth and Phase 4 source data
+
+=== CELL 6 (code) ===
+INPUTS = {
+    "ground_truth": (
+        PHASE5B_DIR
+        / "tables"
+        / "05_Adjudicated_Ground_Truth.csv"
+    ),
+    "phase4_sentences": (
+        PHASE4_DIR
+        / "04_Publication_Sentences.csv"
+    ),
+    "phase4_evidence": (
+        PHASE4_DIR
+        / "05_Publication_NLP_Evidence.csv"
+    ),
+    "phase4_manual": (
+        PHASE4_DIR
+        / "08_Phase4_Manual_Review_Queue.csv"
+    ),
+    "publication_links": (
+        PHASE4_DIR
+        / "01_BioProject_Publication_Links.csv"
+    ),
+    "pubmed_metadata": (
+        PHASE4_DIR
+        / "02_PubMed_Metadata.csv"
+    ),
+    "genome_publication_links": (
+        PHASE4_DIR
+        / "07_Genome_Publication_Links.csv"
+    ),
+}
+
+missing = [
+    str(path)
+    for path in INPUTS.values()
+    if not path.exists()
+]
+
+if missing:
+    raise FileNotFoundError(
+        "Missing required Phase 5C input(s):\n"
+        + "\n".join(missing)
+    )
+
+ground_truth = pd.read_csv(
+    INPUTS["ground_truth"],
+    low_memory=False,
+)
+
+sentences = pd.read_csv(
+    INPUTS["phase4_sentences"],
+    low_memory=False,
+)
+
+old_evidence = pd.read_csv(
+    INPUTS["phase4_evidence"],
+    low_memory=False,
+)
+
+old_manual = pd.read_csv(
+    INPUTS["phase4_manual"],
+    low_memory=False,
+)
+
+publication_links = pd.read_csv(
+    INPUTS["publication_links"],
+    low_memory=False,
+)
+
+pubmed_metadata = pd.read_csv(
+    INPUTS["pubmed_metadata"],
+    low_memory=False,
+)
+
+genome_publication_links = pd.read_csv(
+    INPUTS["genome_publication_links"],
+    low_memory=False,
+)
+
+print("Ground-truth records:", f"{len(ground_truth):,}")
+print("Publication sentences:", f"{len(sentences):,}")
+print("Original Phase 4 evidence:", f"{len(old_evidence):,}")
+
+=== CELL 7 (markdown) ===
+## 4. Build the reviewed NLP development set
+
+=== CELL 8 (code) ===
+nlp_dev = ground_truth.loc[
+    ground_truth[
+        "Validation_Domain"
+    ].eq("Publication_NLP")
+    & ground_truth[
+        "Final_Decision"
+    ].notna()
+].copy()
+
+nlp_dev["Gold_Semantically_Valid"] = (
+    nlp_dev[
+        "Final_Decision"
+    ].isin([
+        "Accept",
+        "Correct",
+    ])
+)
+
+nlp_dev["Gold_Exact"] = (
+    nlp_dev[
+        "Final_Decision"
+    ].eq("Accept")
+)
+
+nlp_dev["Gold_False_Positive"] = (
+    nlp_dev[
+        "Final_Decision"
+    ].eq("Reject")
+)
+
+nlp_dev["Gold_Correction"] = (
+    nlp_dev[
+        "Final_Decision"
+    ].eq("Correct")
+)
+
+nlp_dev["Confidence_Score"] = pd.to_numeric(
+    nlp_dev["Confidence_Score"],
+    errors="coerce",
+)
+
+print("Development NLP records:", f"{len(nlp_dev):,}")
+
+display(
+    nlp_dev[
+        "Final_Decision"
+    ].value_counts(
+        dropna=False
+    )
+)
+
+=== CELL 9 (markdown) ===
+## 5. Reproduce Phase 5B category performance
+
+=== CELL 10 (code) ===
+from statsmodels.stats.proportion import proportion_confint
+
+def wilson(success, total):
+    if total == 0:
+        return np.nan, np.nan, np.nan
+
+    value = success / total
+
+    low, high = proportion_confint(
+        success,
+        total,
+        alpha=0.05,
+        method="wilson",
+    )
+
+    return value, low, high
+
+baseline_rows = []
+
+for category, group in nlp_dev.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+    evaluable = group.loc[
+        group[
+            "Final_Decision"
+        ].isin([
+            "Accept",
+            "Correct",
+            "Reject",
+        ])
+    ]
+
+    n = len(evaluable)
+    semantic_n = int(
+        evaluable[
+            "Gold_Semantically_Valid"
+        ].sum()
+    )
+
+    ppv, low, high = wilson(
+        semantic_n,
+        n,
+    )
+
+    baseline_rows.append({
+        "Evidence_Category": category,
+        "N": n,
+        "Semantic_Valid_N": semantic_n,
+        "False_Positive_N": int(
+            evaluable[
+                "Gold_False_Positive"
+            ].sum()
+        ),
+        "Semantic_PPV": ppv,
+        "CI_Low": low,
+        "CI_High": high,
+    })
+
+baseline_by_category = pd.DataFrame(
+    baseline_rows
+).sort_values(
+    "Semantic_PPV"
+)
+
+display(baseline_by_category)
+
+baseline_by_category.to_csv(
+    TABLE_DIR
+    / "01_Baseline_Performance_By_Category.csv",
+    index=False,
+)
+
+=== CELL 11 (markdown) ===
+## 6. Derive explicit error signatures
+
+These are **transparent diagnostics**, not an opaque model.  
+They target the failure modes observed in the expert-reviewed set.
+
+=== CELL 12 (code) ===
+def norm_text(value):
+    if pd.isna(value):
+        return ""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value).strip(),
+    )
+
+
+def norm_lower(value):
+    return norm_text(value).casefold()
+
+
+TARGET_ORGANISM = re.compile(
+    r"\b(?:"
+    r"klebsiella\s+pneumoniae|"
+    r"k\.\s*pneumoniae|"
+    r"klebsiella\s+spp\.?|"
+    r"klebsiella"
+    r")\b",
+    flags=re.I,
+)
+
+NON_TARGET_ORGANISMS = re.compile(
+    r"\b(?:"
+    r"escherichia\s+coli|e\.\s*coli|"
+    r"acinetobacter\s+baumannii|a\.\s*baumannii|"
+    r"pseudomonas\s+aeruginosa|p\.\s*aeruginosa|"
+    r"staphylococcus\s+(?:aureus|epidermidis)|"
+    r"enterococcus\s+faecium|"
+    r"salmonella(?:\s+enterica)?|"
+    r"enterobacter\s+cloacae"
+    r")\b",
+    flags=re.I,
+)
+
+NEGATION = re.compile(
+    r"\b(?:"
+    r"no|not|neither|without|absence of|"
+    r"did not|was not|were not|"
+    r"negative for|not detected|none detected"
+    r")\b",
+    flags=re.I,
+)
+
+ASSERTION_CUES = re.compile(
+    r"\b(?:"
+    r"we found|we identified|we detected|"
+    r"we observed|we recovered|we isolated|"
+    r"was isolated|were isolated|"
+    r"was recovered|were recovered|"
+    r"was collected|were collected|"
+    r"carried|harbored|harboured|contained|"
+    r"tested resistant|was resistant|were resistant|"
+    r"belonged to|identified as|"
+    r"results showed|demonstrated|confirmed"
+    r")\b",
+    flags=re.I,
+)
+
+METHOD_OR_BACKGROUND_CUES = re.compile(
+    r"\b(?:"
+    r"background|is a leading cause|"
+    r"has been reported|have been reported|"
+    r"known to|commonly|"
+    r"typing method|online databases|"
+    r"comparative genomics|"
+    r"analysis is crucial|"
+    r"risk to human health|"
+    r"animal model|animal models"
+    r")\b",
+    flags=re.I,
+)
+
+GENERIC_GEO = re.compile(
+    r"^(?:"
+    r"hospital|center|centre|province|state|city|"
+    r"district|region|country|site|sites"
+    r")$",
+    flags=re.I,
+)
+
+ISOLATE_CONTEXT = re.compile(
+    r"\b(?:"
+    r"isolate|isolates|strain|strains|"
+    r"sample|samples|specimen|specimens|"
+    r"culture|cultures|genome|genomes"
+    r")\b",
+    flags=re.I,
+)
+
+PATIENT_CONTEXT = re.compile(
+    r"\b(?:"
+    r"patient|patients|infant|infants|"
+    r"neonate|neonates|clinical"
+    r")\b",
+    flags=re.I,
+)
+
+SOURCE_LINK_CUES = re.compile(
+    r"\b(?:"
+    r"isolated from|recovered from|"
+    r"collected from|obtained from|"
+    r"cultured from|samples? from|"
+    r"specimens? from"
+    r")\b",
+    flags=re.I,
+)
+
+TRANSMISSION_EVENT_CUES = re.compile(
+    r"\b(?:"
+    r"outbreak comprised|outbreak involved|"
+    r"transmission cluster|transmission clusters|"
+    r"transmitted between|cross-transmission|"
+    r"nosocomial acquisition|"
+    r"spread between|cluster of \d+ patients"
+    r")\b",
+    flags=re.I,
+)
+
+GENE_ASSERTION_CUES = re.compile(
+    r"\b(?:"
+    r"carried|harbored|harboured|"
+    r"detected|identified|contained|"
+    r"encoded|positive for|"
+    r"gene was present|genes were present"
+    r")\b",
+    flags=re.I,
+)
+
+MEDIA_METHOD_CUES = re.compile(
+    r"\b(?:"
+    r"agar|broth|selective plate|"
+    r"chromid|maldi-tof|"
+    r"screening medium|culture medium"
+    r")\b",
+    flags=re.I,
+)
+
+print("Diagnostic regexes compiled.")
+
+=== CELL 13 (markdown) ===
+## 7. Create context windows for every publication sentence
+
+=== CELL 14 (code) ===
+# Standardize expected sentence columns.
+for col in [
+    "Document_ID",
+    "PMID",
+    "PMCID",
+    "Source_Type",
+    "Section",
+    "Sentence_Text",
+]:
+    if col not in sentences.columns:
+        sentences[col] = pd.NA
+
+if "Sentence_Index" not in sentences.columns:
+    sentences["Sentence_Index"] = (
+        sentences.groupby(
+            "Document_ID",
+            dropna=False,
+        ).cumcount()
+    )
+
+sentences["Sentence_Index"] = pd.to_numeric(
+    sentences["Sentence_Index"],
+    errors="coerce",
+)
+
+sentences = sentences.sort_values(
+    [
+        "Document_ID",
+        "Sentence_Index",
+    ]
+).reset_index(drop=True)
+
+window = CONFIG[
+    "context_window_sentences"
+]
+
+contexts = []
+
+for document_id, group in sentences.groupby(
+    "Document_ID",
+    dropna=False,
+    sort=False,
+):
+    group = group.reset_index()
+
+    texts = (
+        group[
+            "Sentence_Text"
+        ].fillna("")
+        .astype(str)
+        .tolist()
+    )
+
+    for pos, row in group.iterrows():
+        start = max(
+            0,
+            pos - window,
+        )
+
+        end = min(
+            len(group),
+            pos + window + 1,
+        )
+
+        contexts.append({
+            "_row_index": int(
+                row["index"]
+            ),
+            "Context_Text": " ".join(
+                texts[start:end]
+            ),
+        })
+
+context_df = pd.DataFrame(
+    contexts
+).set_index(
+    "_row_index"
+)
+
+sentences["Context_Text"] = (
+    context_df[
+        "Context_Text"
+    ]
+    .reindex(
+        sentences.index
+    )
+    .values
+)
+
+print(
+    "Context windows created:",
+    f"{sentences['Context_Text'].notna().sum():,}",
+)
+
+=== CELL 15 (markdown) ===
+## 8. Geography normalization
+
+The v2 pattern was too permissive because generic words such as `hospital`, `center`, `province`, and `state` were treated as geography.  
+v3 only accepts:
+
+- country names;
+- a proper name followed by Province/State/City/District/Region/County;
+- named hospitals/institutions when the full proper name is captured, not the bare word `hospital`.
+
+=== CELL 16 (code) ===
+import pycountry
+
+COUNTRY_NAMES = sorted(
+    {
+        country.name
+        for country in pycountry.countries
+    }
+    | {
+        getattr(
+            country,
+            "official_name",
+            country.name,
+        )
+        for country in pycountry.countries
+    },
+    key=len,
+    reverse=True,
+)
+
+COUNTRY_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(name)
+        for name in COUNTRY_NAMES
+    )
+    + r")\b",
+    flags=re.I,
+)
+
+NAMED_SUBNATIONAL = re.compile(
+    r"\b(?:"
+    r"[A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,3}"
+    r")\s+(?:"
+    r"Province|State|City|District|Region|County"
+    r")\b"
+)
+
+NAMED_HOSPITAL = re.compile(
+    r"\bHospital\s+"
+    r"[A-Z][A-Za-zÀ-ÿ'\-]+"
+    r"(?:\s+(?:de|del|la|las|los|of|the|[A-Z][A-Za-zÀ-ÿ'\-]+)){0,6}"
+    r"\b"
+)
+
+def geography_terms(sentence):
+    terms = []
+
+    terms.extend(
+        m.group(0)
+        for m in COUNTRY_PATTERN.finditer(
+            sentence
+        )
+    )
+
+    terms.extend(
+        m.group(0)
+        for m in NAMED_SUBNATIONAL.finditer(
+            sentence
+        )
+    )
+
+    terms.extend(
+        m.group(0)
+        for m in NAMED_HOSPITAL.finditer(
+            sentence
+        )
+    )
+
+    # Stable de-duplication.
+    seen = set()
+    output = []
+
+    for term in terms:
+        key = term.casefold()
+
+        if (
+            key not in seen
+            and not GENERIC_GEO.fullmatch(
+                term.strip()
+            )
+        ):
+            seen.add(key)
+            output.append(term.strip())
+
+    return output
+
+print("Geography normalizer ready.")
+
+=== CELL 17 (markdown) ===
+## 9. Refined category dictionaries and extraction patterns
+
+=== CELL 18 (code) ===
+CATEGORY_PATTERNS_V3 = {
+    "Collection_Date": [
+        re.compile(
+            r"\b(?:19|20)\d{2}\b"
+        ),
+    ],
+
+    "Host": [
+        re.compile(
+            r"\b(?:"
+            r"human|patient|patients|"
+            r"chicken|poultry|swine|pig|pigs|"
+            r"cattle|bovine|cow|sheep|goat|"
+            r"dog|dogs|canine|cat|cats|feline|"
+            r"horse|equine|animal|animals"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Isolation_Source": [
+        re.compile(
+            r"\b(?:"
+            r"blood|urine|sputum|stool|faeces|feces|"
+            r"rectal swab|wound|respiratory|"
+            r"water|wastewater|sewage|soil|"
+            r"food|milk|meat|surface|environmental sample"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Infection_Status": [
+        re.compile(
+            r"\b(?:"
+            r"colonization|colonisation|colonized|colonised|"
+            r"infection|infected|carriage|carrier"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Resistance_Gene": [
+        re.compile(
+            r"\b(?:"
+            r"bla(?:KPC|NDM|OXA|CTX-M|SHV|TEM|VIM|IMP)"
+            r"(?:[-_]?\d+)?|"
+            r"KPC-\d+|NDM-\d+|OXA-\d+|"
+            r"CTX-M-\d+|SHV-\d+|TEM-\d+|"
+            r"VIM-\d+|IMP-\d+|"
+            r"mcr-\d+(?:\.\d+)?|"
+            r"qnr[A-Za-z0-9\-]*|"
+            r"rmt[A-Za-z0-9\-]*"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Resistance_Phenotype": [
+        re.compile(
+            r"\b(?:"
+            r"carbapenem[- ]resistant|"
+            r"multidrug[- ]resistant|MDR|XDR|PDR|"
+            r"ESBL[- ]producing|"
+            r"colistin[- ]resistant|"
+            r"resistant to [A-Za-z][A-Za-z\-]+"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Antibiotic_AST": [
+        re.compile(
+            r"\b(?:"
+            r"colistin|meropenem|imipenem|ertapenem|"
+            r"ceftazidime|cefepime|ceftriaxone|"
+            r"ciprofloxacin|gentamicin|amikacin|"
+            r"tigecycline|aztreonam"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Sequence_Type": [
+        re.compile(
+            r"\bST\d+\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Plasmid_MGE": [
+        re.compile(
+            r"\b(?:"
+            r"Inc[A-Za-z0-9()/_\-]+|"
+            r"Col[A-Za-z0-9()/_\-]+|"
+            r"plasmid|integron|transposon|"
+            r"insertion sequence|mobile genetic element"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Transmission_Outbreak": [
+        re.compile(
+            r"\b(?:"
+            r"outbreak|transmission|spread|cluster|"
+            r"nosocomial acquisition|cross-transmission"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Clinical_Outcome": [
+        re.compile(
+            r"\b(?:"
+            r"mortality|death|died|survival|fatal|"
+            r"hospitalisation|hospitalization|"
+            r"intensive care|ICU admission"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+
+    "Virulence": [
+        re.compile(
+            r"\b(?:"
+            r"rmpA2?|iucA|iroB|peg-344|"
+            r"yersiniabactin|aerobactin|"
+            r"hypervirulent|hypervirulence|virulence"
+            r")\b",
+            flags=re.I,
+        ),
+    ],
+}
+
+print(
+    "Refined categories:",
+    len(CATEGORY_PATTERNS_V3) + 1,
+)
+
+=== CELL 19 (markdown) ===
+## 10. Transparent context rules
+
+The rule system returns:
+
+- `Keep_Candidate`
+- `Rule_Reasons`
+- interpretable features used for scoring and ablation.
+
+=== CELL 20 (code) ===
+def explicit_non_target_without_target(text):
+    return (
+        bool(
+            NON_TARGET_ORGANISMS.search(
+                text
+            )
+        )
+        and not bool(
+            TARGET_ORGANISM.search(
+                text
+            )
+        )
+    )
+
+
+def category_context_rule(
+    category,
+    candidate,
+    sentence,
+    context,
+):
+    sentence_l = norm_lower(
+        sentence
+    )
+
+    context_l = norm_lower(
+        context
+    )
+
+    reasons = []
+
+    has_target = bool(
+        TARGET_ORGANISM.search(
+            context
+        )
+    )
+
+    non_target_conflict = (
+        explicit_non_target_without_target(
+            sentence
+        )
+    )
+
+    negated = bool(
+        NEGATION.search(
+            sentence
+        )
+    )
+
+    assertion = bool(
+        ASSERTION_CUES.search(
+            sentence
+        )
+    )
+
+    background = bool(
+        METHOD_OR_BACKGROUND_CUES.search(
+            sentence
+        )
+    )
+
+    if non_target_conflict:
+        reasons.append(
+            "explicit_non_target_organism"
+        )
+
+    # Category-specific logic.
+    if category == "Geography":
+        valid_geo = bool(
+            geography_terms(
+                sentence
+            )
+        )
+
+        if not valid_geo:
+            reasons.append(
+                "no_named_geography"
+            )
+
+    elif category == "Host":
+        host_linked = (
+            bool(
+                SOURCE_LINK_CUES.search(
+                    sentence
+                )
+            )
+            or (
+                bool(
+                    ISOLATE_CONTEXT.search(
+                        sentence
+                    )
+                )
+                and not re.search(
+                    r"\b(?:"
+                    r"human health|animal model|animal models"
+                    r")\b",
+                    sentence,
+                    flags=re.I,
+                )
+            )
+        )
+
+        if not host_linked:
+            reasons.append(
+                "host_not_linked_to_isolate_or_sample"
+            )
+
+    elif category == "Isolation_Source":
+        source_linked = bool(
+            SOURCE_LINK_CUES.search(
+                sentence
+            )
+        )
+
+        if not source_linked:
+            reasons.append(
+                "source_not_linked_to_isolation_or_sampling"
+            )
+
+        if re.search(
+            r"\bred blood cell\b",
+            sentence,
+            flags=re.I,
+        ):
+            reasons.append(
+                "blood_term_is_biological_process"
+            )
+
+    elif category == "Infection_Status":
+        status_linked = (
+            bool(
+                PATIENT_CONTEXT.search(
+                    sentence
+                )
+            )
+            or bool(
+                ISOLATE_CONTEXT.search(
+                    sentence
+                )
+            )
+        )
+
+        if not status_linked:
+            reasons.append(
+                "infection_status_without_subject"
+            )
+
+    elif category == "Transmission_Outbreak":
+        observed_event = bool(
+            TRANSMISSION_EVENT_CUES.search(
+                sentence
+            )
+        )
+
+        if re.search(
+            r"\bgene cluster\b|"
+            r"\btyping method\b|"
+            r"\btransmission epidemiology\b",
+            sentence,
+            flags=re.I,
+        ):
+            observed_event = False
+
+        if not observed_event:
+            reasons.append(
+                "generic_or_non_event_transmission_term"
+            )
+
+    elif category == "Resistance_Gene":
+        gene_asserted = bool(
+            GENE_ASSERTION_CUES.search(
+                sentence
+            )
+        )
+
+        if MEDIA_METHOD_CUES.search(
+            sentence
+        ) and not gene_asserted:
+            reasons.append(
+                "gene_term_from_method_or_selective_media"
+            )
+
+        if not gene_asserted:
+            reasons.append(
+                "gene_not_asserted_as_detected_or_carried"
+            )
+
+    elif category == "Antibiotic_AST":
+        ast_context = bool(
+            re.search(
+                r"\b(?:"
+                r"resistant|resistance|susceptible|susceptibility|"
+                r"MIC|minimum inhibitory concentration"
+                r")\b",
+                sentence,
+                flags=re.I,
+            )
+        )
+
+        if not ast_context:
+            reasons.append(
+                "antibiotic_without_AST_context"
+            )
+
+    elif category == "Sequence_Type":
+        if non_target_conflict:
+            reasons.append(
+                "sequence_type_linked_to_non_target"
+            )
+
+    elif category == "Clinical_Outcome":
+        outcome_subject = bool(
+            PATIENT_CONTEXT.search(
+                sentence
+            )
+        )
+
+        if not outcome_subject:
+            reasons.append(
+                "clinical_outcome_without_patient_context"
+            )
+
+    # General guards.
+    if negated and category in {
+        "Resistance_Gene",
+        "Resistance_Phenotype",
+        "Transmission_Outbreak",
+        "Infection_Status",
+        "Clinical_Outcome",
+    }:
+        reasons.append(
+            "negated_assertion"
+        )
+
+    if background and category in {
+        "Host",
+        "Transmission_Outbreak",
+        "Clinical_Outcome",
+    }:
+        reasons.append(
+            "background_or_method_statement"
+        )
+
+    keep = len(reasons) == 0
+
+    return {
+        "Keep_Candidate": keep,
+        "Rule_Reasons": " | ".join(
+            dict.fromkeys(
+                reasons
+            )
+        ),
+        "Has_Target_Anchor": has_target,
+        "Non_Target_Conflict": non_target_conflict,
+        "Negation_Cue": negated,
+        "Assertion_Cue": assertion,
+        "Background_Cue": background,
+    }
+
+=== CELL 21 (markdown) ===
+## 11. Apply v3 rules to the reviewed development set
+
+=== CELL 22 (code) ===
+dev_rule_rows = []
+
+for _, row in nlp_dev.iterrows():
+    result = category_context_rule(
+        row[
+            "Evidence_Category"
+        ],
+        row[
+            "Candidate_Value"
+        ],
+        row[
+            "Evidence_Text"
+        ],
+        row[
+            "Evidence_Text"
+        ],
+    )
+
+    dev_rule_rows.append(
+        result
+    )
+
+dev_rules = pd.DataFrame(
+    dev_rule_rows,
+    index=nlp_dev.index,
+)
+
+nlp_dev_v3 = pd.concat(
+    [
+        nlp_dev,
+        dev_rules,
+    ],
+    axis=1,
+)
+
+# Candidate-validity classifier metrics.
+from sklearn.metrics import (
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+)
+
+y_true = (
+    nlp_dev_v3[
+        "Gold_Semantically_Valid"
+    ].astype(int)
+)
+
+y_pred = (
+    nlp_dev_v3[
+        "Keep_Candidate"
+    ].astype(int)
+)
+
+apparent_precision = precision_score(
+    y_true,
+    y_pred,
+    zero_division=0,
+)
+
+apparent_valid_capture = recall_score(
+    y_true,
+    y_pred,
+    zero_division=0,
+)
+
+apparent_f1 = f1_score(
+    y_true,
+    y_pred,
+    zero_division=0,
+)
+
+cm = confusion_matrix(
+    y_true,
+    y_pred,
+    labels=[0, 1],
+)
+
+development_summary = pd.DataFrame([
+    {
+        "Metric": "Baseline semantic validity",
+        "Value": float(
+            nlp_dev[
+                "Gold_Semantically_Valid"
+            ].mean()
+        ),
+        "Interpretation": (
+            "Original reviewed extraction PPV."
+        ),
+    },
+    {
+        "Metric": "v3 apparent candidate-validity precision",
+        "Value": apparent_precision,
+        "Interpretation": (
+            "Development-set precision among candidates retained by v3."
+        ),
+    },
+    {
+        "Metric": "v3 apparent reviewed-valid capture",
+        "Value": apparent_valid_capture,
+        "Interpretation": (
+            "Fraction of reviewed valid candidates retained by v3; "
+            "not extraction-engine recall."
+        ),
+    },
+    {
+        "Metric": "v3 candidate-validity F1",
+        "Value": apparent_f1,
+        "Interpretation": (
+            "F1 for classifying already-extracted candidates as valid/invalid; "
+            "not NLP extraction F1."
+        ),
+    },
+])
+
+display(development_summary)
+
+print(
+    "Confusion matrix [invalid, valid]:"
+)
+
+display(
+    pd.DataFrame(
+        cm,
+        index=[
+            "Gold_Invalid",
+            "Gold_Valid",
+        ],
+        columns=[
+            "Predicted_Remove",
+            "Predicted_Keep",
+        ],
+    )
+)
+
+development_summary.to_csv(
+    TABLE_DIR
+    / "02_v3_Apparent_Development_Performance.csv",
+    index=False,
+)
+
+=== CELL 23 (markdown) ===
+## 12. Development performance by category
+
+=== CELL 24 (code) ===
+dev_category_rows = []
+
+for category, group in nlp_dev_v3.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+    selected = group.loc[
+        group[
+            "Keep_Candidate"
+        ]
+    ]
+
+    precision = (
+        selected[
+            "Gold_Semantically_Valid"
+        ].mean()
+        if len(selected)
+        else np.nan
+    )
+
+    valid_total = int(
+        group[
+            "Gold_Semantically_Valid"
+        ].sum()
+    )
+
+    valid_kept = int(
+        selected[
+            "Gold_Semantically_Valid"
+        ].sum()
+    )
+
+    capture = (
+        valid_kept / valid_total
+        if valid_total
+        else np.nan
+    )
+
+    dev_category_rows.append({
+        "Evidence_Category": category,
+        "Reviewed_N": len(group),
+        "v2_Semantic_PPV": float(
+            group[
+                "Gold_Semantically_Valid"
+            ].mean()
+        ),
+        "v3_Selected_N": len(selected),
+        "v3_Apparent_PPV": precision,
+        "v3_Reviewed_Valid_Capture": capture,
+        "Removed_Gold_FP": int(
+            (
+                ~group[
+                    "Keep_Candidate"
+                ]
+                & group[
+                    "Gold_False_Positive"
+                ]
+            ).sum()
+        ),
+        "Removed_Gold_Valid": int(
+            (
+                ~group[
+                    "Keep_Candidate"
+                ]
+                & group[
+                    "Gold_Semantically_Valid"
+                ]
+            ).sum()
+        ),
+    })
+
+dev_by_category = pd.DataFrame(
+    dev_category_rows
+).sort_values(
+    "v3_Apparent_PPV"
+)
+
+display(dev_by_category)
+
+dev_by_category.to_csv(
+    TABLE_DIR
+    / "03_v3_Development_Performance_By_Category.csv",
+    index=False,
+)
+
+=== CELL 25 (markdown) ===
+## 13. Component ablation on reviewed candidate validity
+
+This ablation asks: **which v3 controls help separate valid from invalid already-extracted candidates?**
+
+It is not an extraction recall experiment.
+
+=== CELL 26 (code) ===
+def evaluate_prediction(name, pred):
+    pred = pd.Series(
+        pred,
+        index=nlp_dev_v3.index,
+    ).astype(bool)
+
+    selected = nlp_dev_v3.loc[
+        pred
+    ]
+
+    precision = (
+        selected[
+            "Gold_Semantically_Valid"
+        ].mean()
+        if len(selected)
+        else np.nan
+    )
+
+    valid_total = int(
+        nlp_dev_v3[
+            "Gold_Semantically_Valid"
+        ].sum()
+    )
+
+    valid_kept = int(
+        selected[
+            "Gold_Semantically_Valid"
+        ].sum()
+    )
+
+    capture = (
+        valid_kept / valid_total
+        if valid_total
+        else np.nan
+    )
+
+    return {
+        "Variant": name,
+        "Selected_N": len(selected),
+        "Apparent_PPV": precision,
+        "Reviewed_Valid_Capture": capture,
+        "False_Positives_Selected": int(
+            selected[
+                "Gold_False_Positive"
+            ].sum()
+        ),
+    }
+
+
+full_pred = (
+    nlp_dev_v3[
+        "Keep_Candidate"
+    ]
+)
+
+# Reconstruct relaxed variants by restoring records
+# rejected for each specific reason family.
+reasons = (
+    nlp_dev_v3[
+        "Rule_Reasons"
+    ]
+    .fillna("")
+    .astype(str)
+)
+
+variants = [
+    evaluate_prediction(
+        "Full_v3",
+        full_pred,
+    ),
+
+    evaluate_prediction(
+        "Without_non_target_organism_guard",
+        full_pred
+        | reasons.str.contains(
+            "non_target",
+            case=False,
+            regex=True,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_negation_guard",
+        full_pred
+        | reasons.str.contains(
+            "negated_assertion",
+            case=False,
+            regex=False,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_geography_specificity_guard",
+        full_pred
+        | reasons.str.contains(
+            "no_named_geography",
+            case=False,
+            regex=False,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_isolation_source_link_guard",
+        full_pred
+        | reasons.str.contains(
+            "source_not_linked",
+            case=False,
+            regex=False,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_host_link_guard",
+        full_pred
+        | reasons.str.contains(
+            "host_not_linked",
+            case=False,
+            regex=False,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_transmission_event_guard",
+        full_pred
+        | reasons.str.contains(
+            "generic_or_non_event",
+            case=False,
+            regex=False,
+        ),
+    ),
+
+    evaluate_prediction(
+        "Without_gene_assertion_guard",
+        full_pred
+        | reasons.str.contains(
+            "gene_not_asserted",
+            case=False,
+            regex=False,
+        ),
+    ),
+]
+
+ablation = pd.DataFrame(
+    variants
+)
+
+full_ppv = float(
+    ablation.loc[
+        ablation[
+            "Variant"
+        ].eq("Full_v3"),
+        "Apparent_PPV",
+    ].iloc[0]
+)
+
+ablation[
+    "Delta_PPV_vs_Full"
+] = (
+    ablation[
+        "Apparent_PPV"
+    ]
+    - full_ppv
+)
+
+display(ablation)
+
+ablation.to_csv(
+    TABLE_DIR
+    / "04_v3_Component_Ablation.csv",
+    index=False,
+)
+
+=== CELL 27 (markdown) ===
+## 14. Fit a transparent confidence recalibration model
+
+The original confidence score had weak discrimination.  
+A grouped cross-validation model is fitted on reviewer-labelled candidate extractions using interpretable features.
+
+This model **recalibrates confidence**; it does not replace the deterministic exclusion rules.
+
+=== CELL 28 (code) ===
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import GroupKFold, cross_val_predict
+from sklearn.metrics import roc_auc_score, brier_score_loss
+
+model_df = nlp_dev_v3.copy()
+
+model_df["Original_Confidence"] = (
+    pd.to_numeric(
+        model_df[
+            "Confidence_Score"
+        ],
+        errors="coerce",
+    )
+    .fillna(
+        model_df[
+            "Confidence_Score"
+        ].median()
+    )
+)
+
+model_df["Candidate_In_Sentence"] = (
+    model_df.apply(
+        lambda r: (
+            norm_lower(
+                r["Candidate_Value"]
+            )
+            in norm_lower(
+                r["Evidence_Text"]
+            )
+        )
+        if norm_lower(
+            r["Candidate_Value"]
+        )
+        else False,
+        axis=1,
+    )
+)
+
+feature_cols_num = [
+    "Original_Confidence",
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Cue",
+    "Assertion_Cue",
+    "Background_Cue",
+    "Candidate_In_Sentence",
+]
+
+for col in feature_cols_num:
+    model_df[col] = (
+        model_df[col]
+        .astype(float)
+    )
+
+feature_cols_cat = [
+    "Evidence_Category",
+    "Source_Type",
+]
+
+for col in feature_cols_cat:
+    if col not in model_df.columns:
+        model_df[col] = "Missing"
+
+X = model_df[
+    feature_cols_num
+    + feature_cols_cat
+]
+
+y = model_df[
+    "Gold_Semantically_Valid"
+].astype(int)
+
+groups = (
+    model_df[
+        "PMID"
+    ]
+    .fillna(
+        model_df[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+preprocessor = ColumnTransformer([
+    (
+        "categorical",
+        OneHotEncoder(
+            handle_unknown="ignore"
+        ),
+        feature_cols_cat,
+    ),
+    (
+        "numeric",
+        "passthrough",
+        feature_cols_num,
+    ),
+])
+
+calibrator = Pipeline([
+    (
+        "prep",
+        preprocessor,
+    ),
+    (
+        "logit",
+        LogisticRegression(
+            max_iter=2000,
+            class_weight="balanced",
+            random_state=CONFIG[
+                "random_seed"
+            ],
+        ),
+    ),
+])
+
+unique_groups = groups.nunique()
+
+n_splits = min(
+    5,
+    unique_groups,
+)
+
+if n_splits >= 2:
+    cv = GroupKFold(
+        n_splits=n_splits
+    )
+
+    cv_probability = cross_val_predict(
+        calibrator,
+        X,
+        y,
+        groups=groups,
+        cv=cv,
+        method="predict_proba",
+    )[:, 1]
+
+    cv_auc = roc_auc_score(
+        y,
+        cv_probability,
+    )
+
+    cv_brier = brier_score_loss(
+        y,
+        cv_probability,
+    )
+
+else:
+    cv_probability = np.full(
+        len(model_df),
+        np.nan,
+    )
+
+    cv_auc = np.nan
+    cv_brier = np.nan
+
+calibrator.fit(
+    X,
+    y,
+)
+
+model_df[
+    "CV_Refined_Probability"
+] = cv_probability
+
+calibration_summary = pd.DataFrame([
+    {
+        "Metric": "Grouped_CV_AUC",
+        "Value": cv_auc,
+    },
+    {
+        "Metric": "Grouped_CV_Brier",
+        "Value": cv_brier,
+    },
+])
+
+display(calibration_summary)
+
+calibration_summary.to_csv(
+    TABLE_DIR
+    / "05_v3_Confidence_Recalibration_CV.csv",
+    index=False,
+)
+
+=== CELL 29 (markdown) ===
+## 15. Refined extraction helpers
+
+=== CELL 30 (code) ===
+def stable_unique(values):
+    output = []
+    seen = set()
+
+    for value in values:
+        value = norm_text(
+            value
+        )
+
+        if not value:
+            continue
+
+        key = value.casefold()
+
+        if key not in seen:
+            seen.add(key)
+            output.append(value)
+
+    return output
+
+
+def extract_terms_v3(
+    category,
+    sentence,
+):
+    if category == "Geography":
+        return geography_terms(
+            sentence
+        )
+
+    terms = []
+
+    for pattern in CATEGORY_PATTERNS_V3[
+        category
+    ]:
+        terms.extend(
+            match.group(0)
+            for match in pattern.finditer(
+                sentence
+            )
+        )
+
+    return stable_unique(
+        terms
+    )
+
+
+def base_score_v3(
+    sentence,
+    source_type,
+    section,
+    terms,
+    rule_result,
+):
+    score = 0.50
+
+    source = norm_lower(
+        source_type
+    )
+
+    section_l = norm_lower(
+        section
+    )
+
+    if "pmc_full_text" in source:
+        score += 0.08
+    elif "abstract" in source:
+        score += 0.05
+
+    if any(
+        token in section_l
+        for token in [
+            "result",
+            "method",
+            "material",
+        ]
+    ):
+        score += 0.08
+
+    elif "abstract" in section_l:
+        score += 0.06
+
+    if rule_result[
+        "Assertion_Cue"
+    ]:
+        score += 0.07
+
+    if rule_result[
+        "Has_Target_Anchor"
+    ]:
+        score += 0.05
+
+    score += min(
+        0.10,
+        0.02 * len(terms),
+    )
+
+    if rule_result[
+        "Negation_Cue"
+    ]:
+        score -= 0.08
+
+    if rule_result[
+        "Non_Target_Conflict"
+    ]:
+        score -= 0.20
+
+    if rule_result[
+        "Background_Cue"
+    ]:
+        score -= 0.05
+
+    return float(
+        np.clip(
+            score,
+            0,
+            1,
+        )
+    )
+
+=== CELL 31 (markdown) ===
+## 16. Re-run NLP v3 over the complete publication sentence corpus
+
+This is the actual refined Phase 4 re-extraction step.  
+It uses the original publication sentence corpus rather than simply deleting rejected validation rows.
+
+=== CELL 32 (code) ===
+from tqdm.auto import tqdm
+
+categories_v3 = list(
+    CATEGORY_PATTERNS_V3.keys()
+) + [
+    "Geography"
+]
+
+evidence_records_v3 = []
+
+for _, row in tqdm(
+    sentences.iterrows(),
+    total=len(sentences),
+    desc="Phase4 NLP v3 re-extraction",
+):
+    sentence = norm_text(
+        row[
+            "Sentence_Text"
+        ]
+    )
+
+    context = norm_text(
+        row[
+            "Context_Text"
+        ]
+    )
+
+    if not sentence:
+        continue
+
+    for category in categories_v3:
+        terms = extract_terms_v3(
+            category,
+            sentence,
+        )
+
+        if not terms:
+            continue
+
+        candidate = "; ".join(
+            terms
+        )
+
+        rule_result = category_context_rule(
+            category,
+            candidate,
+            sentence,
+            context,
+        )
+
+        raw_score = base_score_v3(
+            sentence,
+            row[
+                "Source_Type"
+            ],
+            row[
+                "Section"
+            ],
+            terms,
+            rule_result,
+        )
+
+        evidence_records_v3.append({
+            **row.to_dict(),
+            "Evidence_Category": category,
+            "Matched_Terms": candidate,
+            "Pattern_Count": len(
+                terms
+            ),
+            "Rule_Keep": bool(
+                rule_result[
+                    "Keep_Candidate"
+                ]
+            ),
+            "Rule_Reasons": rule_result[
+                "Rule_Reasons"
+            ],
+            "Has_Target_Anchor": rule_result[
+                "Has_Target_Anchor"
+            ],
+            "Non_Target_Conflict": rule_result[
+                "Non_Target_Conflict"
+            ],
+            "Negation_Flag": rule_result[
+                "Negation_Cue"
+            ],
+            "Assertion_Cue": rule_result[
+                "Assertion_Cue"
+            ],
+            "Background_Cue": rule_result[
+                "Background_Cue"
+            ],
+            "NLP_v3_Raw_Score": raw_score,
+            "Extraction_Method": (
+                "transparent_rule_based_NLP_v3"
+            ),
+        })
+
+evidence_v3 = pd.DataFrame(
+    evidence_records_v3
+)
+
+if evidence_v3.empty:
+    raise RuntimeError(
+        "NLP v3 produced no evidence rows."
+    )
+
+evidence_v3.insert(
+    0,
+    "Phase4_v3_Evidence_ID",
+    [
+        f"P4V3_EVID_{i:09d}"
+        for i in range(
+            1,
+            len(evidence_v3) + 1,
+        )
+    ],
+)
+
+print(
+    "NLP v3 candidate rows:",
+    f"{len(evidence_v3):,}",
+)
+
+print(
+    "Rule-retained:",
+    f"{evidence_v3['Rule_Keep'].sum():,}",
+)
+
+print(
+    "Rule-rejected:",
+    f"{(~evidence_v3['Rule_Keep']).sum():,}",
+)
+
+=== CELL 33 (markdown) ===
+## 17. Apply confidence recalibration to v3 evidence
+
+=== CELL 34 (code) ===
+# Prepare the same model feature schema.
+evidence_v3[
+    "Original_Confidence"
+] = evidence_v3[
+    "NLP_v3_Raw_Score"
+].astype(float)
+
+evidence_v3[
+    "Candidate_In_Sentence"
+] = evidence_v3.apply(
+    lambda r: (
+        norm_lower(
+            r["Matched_Terms"].split(
+                ";"
+            )[0]
+        )
+        in norm_lower(
+            r["Sentence_Text"]
+        )
+    )
+    if norm_lower(
+        r["Matched_Terms"]
+    )
+    else False,
+    axis=1,
+)
+
+for col in feature_cols_num:
+    if col not in evidence_v3.columns:
+        evidence_v3[col] = 0.0
+
+    evidence_v3[col] = (
+        evidence_v3[col]
+        .astype(float)
+    )
+
+for col in feature_cols_cat:
+    if col not in evidence_v3.columns:
+        evidence_v3[col] = "Missing"
+
+X_v3 = evidence_v3[
+    feature_cols_num
+    + feature_cols_cat
+]
+
+evidence_v3[
+    "NLP_v3_Calibrated_Probability"
+] = calibrator.predict_proba(
+    X_v3
+)[:, 1]
+
+evidence_v3[
+    "NLP_v3_Final_Score"
+] = (
+    0.50
+    * evidence_v3[
+        "NLP_v3_Raw_Score"
+    ]
+    + 0.50
+    * evidence_v3[
+        "NLP_v3_Calibrated_Probability"
+    ]
+)
+
+evidence_v3[
+    "Validation_Status"
+] = "rule_rejected"
+
+keep_mask = evidence_v3[
+    "Rule_Keep"
+]
+
+evidence_v3.loc[
+    keep_mask
+    & evidence_v3[
+        "NLP_v3_Final_Score"
+    ].ge(
+        CONFIG[
+            "high_confidence_threshold"
+        ]
+    ),
+    "Validation_Status",
+] = "high_confidence"
+
+evidence_v3.loc[
+    keep_mask
+    & evidence_v3[
+        "NLP_v3_Final_Score"
+    ].between(
+        CONFIG[
+            "manual_review_threshold"
+        ],
+        CONFIG[
+            "high_confidence_threshold"
+        ],
+        inclusive="left",
+    ),
+    "Validation_Status",
+] = "manual_review"
+
+evidence_v3.loc[
+    keep_mask
+    & evidence_v3[
+        "NLP_v3_Final_Score"
+    ].lt(
+        CONFIG[
+            "manual_review_threshold"
+        ]
+    ),
+    "Validation_Status",
+] = "low_confidence"
+
+display(
+    evidence_v3[
+        "Validation_Status"
+    ].value_counts(
+        dropna=False
+    )
+)
+
+=== CELL 35 (markdown) ===
+## 18. Link v3 evidence back to original Phase 4 evidence
+
+This allows exclusion of all previously reviewed evidence from the new held-out validation sample.
+
+=== CELL 36 (code) ===
+def make_key(
+    pmid,
+    category,
+    sentence,
+    candidate,
+):
+    return (
+        norm_lower(pmid),
+        norm_lower(category),
+        norm_lower(sentence),
+        norm_lower(candidate),
+    )
+
+# Exact full-candidate key.
+old_evidence[
+    "_review_key"
+] = old_evidence.apply(
+    lambda r: make_key(
+        r.get(
+            "PMID"
+        ),
+        r.get(
+            "Evidence_Category"
+        ),
+        r.get(
+            "Sentence_Text"
+        ),
+        r.get(
+            "Matched_Terms"
+        ),
+    ),
+    axis=1,
+)
+
+evidence_v3[
+    "_review_key"
+] = evidence_v3.apply(
+    lambda r: make_key(
+        r.get(
+            "PMID"
+        ),
+        r.get(
+            "Evidence_Category"
+        ),
+        r.get(
+            "Sentence_Text"
+        ),
+        r.get(
+            "Matched_Terms"
+        ),
+    ),
+    axis=1,
+)
+
+reviewed_ids = set(
+    nlp_dev[
+        "Validation_Record_ID"
+    ].astype(str)
+)
+
+old_reviewed_keys = set(
+    old_evidence.loc[
+        old_evidence[
+            "Phase4_Evidence_ID"
+        ].astype(str).isin(
+            reviewed_ids
+        ),
+        "_review_key",
+    ]
+)
+
+# Also exclude same sentence/category even when candidate normalization changed.
+reviewed_sentence_category = set(
+    (
+        norm_lower(
+            row[
+                "PMID"
+            ]
+        ),
+        norm_lower(
+            row[
+                "Evidence_Category"
+            ]
+        ),
+        norm_lower(
+            row[
+                "Evidence_Text"
+            ]
+        ),
+    )
+    for _, row in nlp_dev.iterrows()
+)
+
+evidence_v3[
+    "Previously_Reviewed"
+] = evidence_v3.apply(
+    lambda r: (
+        r[
+            "_review_key"
+        ]
+        in old_reviewed_keys
+        or (
+            norm_lower(
+                r.get(
+                    "PMID"
+                )
+            ),
+            norm_lower(
+                r[
+                    "Evidence_Category"
+                ]
+            ),
+            norm_lower(
+                r[
+                    "Sentence_Text"
+                ]
+            ),
+        )
+        in reviewed_sentence_category
+    ),
+    axis=1,
+)
+
+print(
+    "Previously reviewed v3 rows:",
+    f"{evidence_v3['Previously_Reviewed'].sum():,}",
+)
+
+=== CELL 37 (markdown) ===
+## 19. Export refined Phase 4 v3 evidence
+
+=== CELL 38 (code) ===
+evidence_v3.to_csv(
+    REFINED_DIR
+    / "01_Publication_NLP_Evidence_v3_All.csv",
+    index=False,
+)
+
+evidence_v3.to_parquet(
+    REFINED_DIR
+    / "01_Publication_NLP_Evidence_v3_All.parquet",
+    index=False,
+)
+
+retained_v3 = evidence_v3.loc[
+    evidence_v3[
+        "Rule_Keep"
+    ]
+].copy()
+
+retained_v3.to_csv(
+    REFINED_DIR
+    / "02_Publication_NLP_Evidence_v3_Retained.csv",
+    index=False,
+)
+
+rejected_v3 = evidence_v3.loc[
+    ~evidence_v3[
+        "Rule_Keep"
+    ]
+].copy()
+
+rejected_v3.to_csv(
+    REFINED_DIR
+    / "03_Publication_NLP_Evidence_v3_Rule_Rejected.csv",
+    index=False,
+)
+
+print(
+    "All v3 evidence:",
+    len(evidence_v3),
+)
+
+print(
+    "Retained v3 evidence:",
+    len(retained_v3),
+)
+
+print(
+    "Rule-rejected v3 evidence:",
+    len(rejected_v3),
+)
+
+=== CELL 39 (markdown) ===
+## 20. Build a new independent held-out validation sample
+
+The new held-out sample contains **previously unreviewed** v3 evidence only.
+
+Sampling is stratified by:
+
+- Evidence category
+- refined score band
+- source type
+
+This sample must be reviewed before final Phase 4 v3 performance is claimed.
+
+=== CELL 40 (code) ===
+heldout_pool = evidence_v3.loc[
+    evidence_v3[
+        "Rule_Keep"
+    ]
+    & ~evidence_v3[
+        "Previously_Reviewed"
+    ]
+].copy()
+
+heldout_pool[
+    "Score_Band"
+] = pd.cut(
+    heldout_pool[
+        "NLP_v3_Final_Score"
+    ],
+    bins=[
+        -np.inf,
+        0.65,
+        0.75,
+        0.85,
+        np.inf,
+    ],
+    labels=[
+        "Low",
+        "Moderate",
+        "High",
+        "Very_High",
+    ],
+)
+
+sample_parts = []
+
+for category, category_group in heldout_pool.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+    target = min(
+        CONFIG[
+            "heldout_target_per_category"
+        ],
+        len(category_group),
+    )
+
+    if target == 0:
+        continue
+
+    strata = list(
+        category_group.groupby(
+            [
+                "Score_Band",
+                "Source_Type",
+            ],
+            dropna=False,
+        )
+    )
+
+    provisional = []
+
+    for key, stratum in strata:
+        proportional = int(
+            round(
+                target
+                * len(stratum)
+                / len(category_group)
+            )
+        )
+
+        n = min(
+            len(stratum),
+            max(
+                CONFIG[
+                    "heldout_min_per_score_band"
+                ],
+                proportional,
+            ),
+        )
+
+        provisional.append(
+            [
+                key,
+                stratum,
+                n,
+            ]
+        )
+
+    # Reduce over-allocation while preserving some representation.
+    total = sum(
+        x[2]
+        for x in provisional
+    )
+
+    while (
+        total > target
+        and any(
+            x[2] > 1
+            for x in provisional
+        )
+    ):
+        provisional.sort(
+            key=lambda x: x[2],
+            reverse=True,
+        )
+
+        for item in provisional:
+            if (
+                total <= target
+            ):
+                break
+
+            if item[2] > 1:
+                item[2] -= 1
+                total -= 1
+
+    for idx, (
+        key,
+        stratum,
+        n,
+    ) in enumerate(
+        provisional
+    ):
+        if n <= 0:
+            continue
+
+        sample_parts.append(
+            stratum.sample(
+                n=n,
+                random_state=(
+                    CONFIG[
+                        "random_seed"
+                    ]
+                    + len(
+                        sample_parts
+                    )
+                ),
+            )
+        )
+
+heldout_sample = (
+    pd.concat(
+        sample_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+    .reset_index(drop=True)
+    if sample_parts
+    else pd.DataFrame(
+        columns=heldout_pool.columns
+    )
+)
+
+if (
+    len(heldout_sample)
+    > CONFIG[
+        "heldout_target_total"
+    ]
+):
+    # Preserve category representation.
+    heldout_sample = (
+        heldout_sample.groupby(
+            "Evidence_Category",
+            group_keys=False,
+            dropna=False,
+        )
+        .apply(
+            lambda g: g.sample(
+                n=min(
+                    len(g),
+                    max(
+                        1,
+                        int(
+                            round(
+                                CONFIG[
+                                    "heldout_target_total"
+                                ]
+                                * len(g)
+                                / len(
+                                    heldout_sample
+                                )
+                            )
+                        ),
+                    ),
+                ),
+                random_state=CONFIG[
+                    "random_seed"
+                ],
+            ),
+            include_groups=False,
+        )
+        .reset_index(drop=True)
+    )
+
+print(
+    "Held-out validation sample:",
+    f"{len(heldout_sample):,}",
+)
+
+display(
+    heldout_sample[
+        "Evidence_Category"
+    ].value_counts(
+        dropna=False
+    )
+)
+
+=== CELL 41 (markdown) ===
+## 21. Generate held-out reviewer workbook
+
+=== CELL 42 (code) ===
+from openpyxl import load_workbook
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment,
+)
+from openpyxl.worksheet.datavalidation import (
+    DataValidation,
+)
+from openpyxl.utils import get_column_letter
+
+VALID_DECISIONS = [
+    "Accept",
+    "Reject",
+    "Correct",
+    "Insufficient_Evidence",
+    "Not_Applicable",
+]
+
+heldout_review = heldout_sample.copy()
+
+heldout_review[
+    "Validation_Record_ID"
+] = heldout_review[
+    "Phase4_v3_Evidence_ID"
+]
+
+heldout_review[
+    "Validation_Domain"
+] = "Publication_NLP_v3_Heldout"
+
+heldout_review[
+    "Candidate_Value"
+] = heldout_review[
+    "Matched_Terms"
+]
+
+heldout_review[
+    "Pipeline_Recommendation"
+] = np.where(
+    heldout_review[
+        "Validation_Status"
+    ].eq("high_confidence"),
+    "Accept candidate if evidence and context support it",
+    "Human validation required",
+)
+
+for col, default in {
+    "Reviewer_Decision": pd.NA,
+    "Reviewer_Corrected_Value": pd.NA,
+    "Reviewer_Name": pd.NA,
+    "Reviewer_Date": pd.NA,
+    "Reviewer_Confidence": pd.NA,
+    "Reviewer_Notes": pd.NA,
+}.items():
+    heldout_review[col] = default
+
+review_columns = [
+    "Validation_Record_ID",
+    "Validation_Domain",
+    "PMID",
+    "PMCID",
+    "Document_ID",
+    "Source_Type",
+    "Section",
+    "Evidence_Category",
+    "Candidate_Value",
+    "Sentence_Text",
+    "Context_Text",
+    "NLP_v3_Raw_Score",
+    "NLP_v3_Calibrated_Probability",
+    "NLP_v3_Final_Score",
+    "Score_Band",
+    "Pipeline_Recommendation",
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+for col in review_columns:
+    if col not in heldout_review.columns:
+        heldout_review[col] = pd.NA
+
+heldout_review = heldout_review[
+    review_columns
+]
+
+heldout_workbook = (
+    HELDOUT_DIR
+    / "Phase5D_NLP_v3_Heldout_Validation_Workbook.xlsx"
+)
+
+instructions = pd.DataFrame({
+    "Instruction": [
+        "Review each record independently using Sentence_Text and Context_Text.",
+        "Accept only if Candidate_Value is correctly supported by the evidence.",
+        "Correct when the concept is valid but the extracted value requires correction.",
+        "Reject false-positive, wrong-organism, wrong-category, generic, method-only, or negated extractions.",
+        "Use Insufficient_Evidence if the evidence cannot support a defensible decision.",
+        "Do not use the development-set results while reviewing this held-out sample.",
+    ]
+})
+
+with pd.ExcelWriter(
+    heldout_workbook,
+    engine="openpyxl",
+) as writer:
+    heldout_review.to_excel(
+        writer,
+        sheet_name="Review_Queue",
+        index=False,
+    )
+
+    instructions.to_excel(
+        writer,
+        sheet_name="Instructions",
+        index=False,
+    )
+
+    pd.DataFrame({
+        "Allowed_Decisions": VALID_DECISIONS
+    }).to_excel(
+        writer,
+        sheet_name="Allowed_Values",
+        index=False,
+    )
+
+wb = load_workbook(
+    heldout_workbook
+)
+
+ws = wb[
+    "Review_Queue"
+]
+
+ws.freeze_panes = "A2"
+ws.auto_filter.ref = ws.dimensions
+ws.sheet_view.showGridLines = False
+
+header_fill = PatternFill(
+    "solid",
+    fgColor="1F4E78",
+)
+
+header_font = Font(
+    color="FFFFFF",
+    bold=True,
+)
+
+review_fill = PatternFill(
+    "solid",
+    fgColor="D9EAF7",
+)
+
+for cell in ws[1]:
+    cell.fill = header_fill
+    cell.font = header_font
+    cell.alignment = Alignment(
+        horizontal="center",
+        vertical="center",
+        wrap_text=True,
+    )
+
+headers = {
+    cell.value: cell.column
+    for cell in ws[1]
+}
+
+decision_letter = get_column_letter(
+    headers[
+        "Reviewer_Decision"
+    ]
+)
+
+dv = DataValidation(
+    type="list",
+    formula1='"'
+    + ",".join(
+        VALID_DECISIONS
+    )
+    + '"',
+    allow_blank=True,
+)
+
+ws.add_data_validation(
+    dv
+)
+
+dv.add(
+    f"{decision_letter}2:"
+    f"{decision_letter}{ws.max_row}"
+)
+
+confidence_letter = get_column_letter(
+    headers[
+        "Reviewer_Confidence"
+    ]
+)
+
+dv_conf = DataValidation(
+    type="list",
+    formula1='"High,Moderate,Low"',
+    allow_blank=True,
+)
+
+ws.add_data_validation(
+    dv_conf
+)
+
+dv_conf.add(
+    f"{confidence_letter}2:"
+    f"{confidence_letter}{ws.max_row}"
+)
+
+for name in [
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]:
+    col = headers[name]
+
+    for row in range(
+        1,
+        ws.max_row + 1,
+    ):
+        ws.cell(
+            row=row,
+            column=col,
+        ).fill = review_fill
+
+for col_cells in ws.columns:
+    letter = get_column_letter(
+        col_cells[0].column
+    )
+
+    widths = [
+        len(
+            str(
+                cell.value
+            )
+        )
+        if cell.value is not None
+        else 0
+        for cell in list(
+            col_cells
+        )[:250]
+    ]
+
+    ws.column_dimensions[
+        letter
+    ].width = min(
+        max(
+            widths
+            + [10]
+        )
+        + 2,
+        65,
+    )
+
+for row in ws.iter_rows():
+    for cell in row:
+        cell.alignment = Alignment(
+            vertical="top",
+            wrap_text=True,
+        )
+
+wb.save(
+    heldout_workbook
+)
+
+print(
+    "Held-out workbook:",
+    heldout_workbook,
+)
+
+=== CELL 43 (markdown) ===
+## 22. Optional — import completed held-out review and calculate final v3 PPV
+
+After independent review, save the file as:
+
+`Phase5D_NLP_v3_Heldout_Validation_Workbook_COMPLETED.xlsx`
+
+in the same `heldout_validation` directory and run this section.
+
+=== CELL 44 (code) ===
+completed_heldout = (
+    HELDOUT_DIR
+    / "Phase5D_NLP_v3_Heldout_Validation_Workbook_COMPLETED.xlsx"
+)
+
+if not completed_heldout.exists():
+    print(
+        "Completed held-out review not found yet. "
+        "This is expected until Phase 5D review is finished."
+    )
+
+    heldout_results = pd.DataFrame()
+
+else:
+    heldout_results = pd.read_excel(
+        completed_heldout,
+        sheet_name="Review_Queue",
+        dtype="string",
+    )
+
+    heldout_results[
+        "Reviewer_Decision"
+    ] = (
+        heldout_results[
+            "Reviewer_Decision"
+        ]
+        .astype("string")
+        .str.strip()
+    )
+
+    invalid = heldout_results.loc[
+        ~heldout_results[
+            "Reviewer_Decision"
+        ].isin(
+            VALID_DECISIONS
+        )
+    ]
+
+    if not invalid.empty:
+        raise ValueError(
+            "Invalid or missing held-out reviewer decisions."
+        )
+
+    evaluable = heldout_results.loc[
+        heldout_results[
+            "Reviewer_Decision"
+        ].isin([
+            "Accept",
+            "Correct",
+            "Reject",
+        ])
+    ].copy()
+
+    evaluable[
+        "Semantic_Valid"
+    ] = evaluable[
+        "Reviewer_Decision"
+    ].isin([
+        "Accept",
+        "Correct",
+    ])
+
+    final_ppv = float(
+        evaluable[
+            "Semantic_Valid"
+        ].mean()
+    )
+
+    final_fp = float(
+        evaluable[
+            "Reviewer_Decision"
+        ].eq("Reject")
+        .mean()
+    )
+
+    final_v3_summary = pd.DataFrame([
+        {
+            "Metric": "Heldout semantic PPV",
+            "Value": final_ppv,
+            "Target": CONFIG[
+                "heldout_target_semantic_ppv"
+            ],
+            "Status": (
+                "PASS"
+                if final_ppv
+                >= CONFIG[
+                    "heldout_target_semantic_ppv"
+                ]
+                else "FAIL"
+            ),
+        },
+        {
+            "Metric": "Heldout false-positive rate",
+            "Value": final_fp,
+            "Target": CONFIG[
+                "heldout_target_max_fp_rate"
+            ],
+            "Status": (
+                "PASS"
+                if final_fp
+                <= CONFIG[
+                    "heldout_target_max_fp_rate"
+                ]
+                else "FAIL"
+            ),
+        },
+    ])
+
+    display(
+        final_v3_summary
+    )
+
+    final_v3_summary.to_csv(
+        TABLE_DIR
+        / "06_v3_Heldout_Final_Performance.csv",
+        index=False,
+    )
+
+=== CELL 45 (markdown) ===
+## 23. Generate false-negative audit corpus for future recall estimation
+
+The current validation scheme estimates PPV but not extraction recall.  
+This section samples publication sentences independently of whether v3 extracted anything. Reviewers can annotate all relevant entities in these sentences later.
+
+=== CELL 46 (code) ===
+# Exclude sentences that are already in the held-out extraction validation.
+heldout_sentence_keys = set(
+    (
+        norm_lower(
+            row[
+                "PMID"
+            ]
+        ),
+        norm_lower(
+            row[
+                "Sentence_Text"
+            ]
+        ),
+    )
+    for _, row in heldout_sample.iterrows()
+)
+
+sentence_audit_pool = sentences.loc[
+    ~sentences.apply(
+        lambda r: (
+            norm_lower(
+                r[
+                    "PMID"
+                ]
+            ),
+            norm_lower(
+                r[
+                    "Sentence_Text"
+                ]
+            ),
+        )
+        in heldout_sentence_keys,
+        axis=1,
+    )
+].copy()
+
+# Prefer sentences with biological/epidemiological language,
+# while keeping a random component.
+keyword_union = re.compile(
+    r"\b(?:"
+    r"klebsiella|isolate|strain|patient|"
+    r"resistant|resistance|gene|plasmid|"
+    r"blood|urine|water|outbreak|transmission|"
+    r"ST\d+|mortality|death"
+    r")\b",
+    flags=re.I,
+)
+
+sentence_audit_pool[
+    "Keyword_Rich"
+] = (
+    sentence_audit_pool[
+        "Sentence_Text"
+    ]
+    .fillna("")
+    .astype(str)
+    .map(
+        lambda x: bool(
+            keyword_union.search(
+                x
+            )
+        )
+    )
+)
+
+rich = sentence_audit_pool.loc[
+    sentence_audit_pool[
+        "Keyword_Rich"
+    ]
+]
+
+other = sentence_audit_pool.loc[
+    ~sentence_audit_pool[
+        "Keyword_Rich"
+    ]
+]
+
+n_total = min(
+    400,
+    len(
+        sentence_audit_pool
+    ),
+)
+
+n_rich = min(
+    int(
+        round(
+            0.75
+            * n_total
+        )
+    ),
+    len(rich),
+)
+
+n_other = min(
+    n_total - n_rich,
+    len(other),
+)
+
+recall_audit_sample = pd.concat([
+    rich.sample(
+        n=n_rich,
+        random_state=CONFIG[
+            "random_seed"
+        ],
+    )
+    if n_rich
+    else rich.head(0),
+
+    other.sample(
+        n=n_other,
+        random_state=CONFIG[
+            "random_seed"
+        ] + 1,
+    )
+    if n_other
+    else other.head(0),
+], ignore_index=True)
+
+recall_audit_sample[
+    "Gold_Entities_All_Categories"
+] = pd.NA
+
+recall_audit_sample[
+    "Reviewer_Name"
+] = pd.NA
+
+recall_audit_sample[
+    "Reviewer_Notes"
+] = pd.NA
+
+recall_audit_sample.to_csv(
+    HELDOUT_DIR
+    / "Recall_Audit_Sentence_Sample.csv",
+    index=False,
+)
+
+print(
+    "Recall-audit sentence sample:",
+    len(recall_audit_sample),
+)
+
+=== CELL 47 (markdown) ===
+## 24. Diagnostic figures
+
+=== CELL 48 (code) ===
+import matplotlib.pyplot as plt
+
+# Baseline vs apparent v3 PPV by category.
+plot_df = (
+    dev_by_category
+    .sort_values(
+        "v2_Semantic_PPV"
+    )
+)
+
+fig, ax = plt.subplots(
+    figsize=(9, 7)
+)
+
+y = np.arange(
+    len(plot_df)
+)
+
+height = 0.38
+
+ax.barh(
+    y - height / 2,
+    plot_df[
+        "v2_Semantic_PPV"
+    ],
+    height=height,
+    label="Phase 4 v2",
+)
+
+ax.barh(
+    y + height / 2,
+    plot_df[
+        "v3_Apparent_PPV"
+    ],
+    height=height,
+    label="Phase 4 v3 apparent",
+)
+
+ax.set_yticks(
+    y
+)
+
+ax.set_yticklabels(
+    plot_df[
+        "Evidence_Category"
+    ]
+)
+
+ax.set_xlim(
+    0,
+    1.05,
+)
+
+ax.set_xlabel(
+    "Semantic PPV"
+)
+
+ax.set_title(
+    "Development-set NLP refinement by category"
+)
+
+ax.legend()
+
+fig.tight_layout()
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_v2_vs_v3_Development_PPV.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_v2_vs_v3_Development_PPV.pdf",
+    bbox_inches="tight",
+)
+
+plt.show()
+
+
+# Error rule frequency.
+reason_series = (
+    nlp_dev_v3.loc[
+        ~nlp_dev_v3[
+            "Keep_Candidate"
+        ],
+        "Rule_Reasons",
+    ]
+    .fillna("")
+    .str.split(
+        " | ",
+        regex=False,
+    )
+    .explode()
+)
+
+reason_counts = (
+    reason_series.loc[
+        reason_series.ne("")
+    ]
+    .value_counts()
+    .sort_values()
+)
+
+fig, ax = plt.subplots(
+    figsize=(9, 6)
+)
+
+ax.barh(
+    reason_counts.index,
+    reason_counts.values,
+)
+
+ax.set_xlabel(
+    "Development records flagged"
+)
+
+ax.set_title(
+    "NLP v3 rule-trigger profile"
+)
+
+fig.tight_layout()
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_v3_Rule_Trigger_Profile.png",
+    dpi=300,
+    bbox_inches="tight",
+)
+
+fig.savefig(
+    FIGURE_DIR
+    / "Figure_v3_Rule_Trigger_Profile.pdf",
+    bbox_inches="tight",
+)
+
+plt.show()
+
+=== CELL 49 (markdown) ===
+## 25. Build Phase 5C summary and decision gate
+
+=== CELL 50 (code) ===
+baseline_ppv = float(
+    nlp_dev[
+        "Gold_Semantically_Valid"
+    ].mean()
+)
+
+v3_selected = nlp_dev_v3.loc[
+    nlp_dev_v3[
+        "Keep_Candidate"
+    ]
+]
+
+v3_ppv = (
+    float(
+        v3_selected[
+            "Gold_Semantically_Valid"
+        ].mean()
+    )
+    if len(v3_selected)
+    else np.nan
+)
+
+v3_fp = (
+    float(
+        v3_selected[
+            "Gold_False_Positive"
+        ].mean()
+    )
+    if len(v3_selected)
+    else np.nan
+)
+
+development_gate = (
+    pd.notna(
+        v3_ppv
+    )
+    and v3_ppv
+    >= CONFIG[
+        "development_target_semantic_ppv"
+    ]
+    and v3_fp
+    <= CONFIG[
+        "development_target_max_fp_rate"
+    ]
+)
+
+summary = pd.DataFrame([
+    {
+        "Metric": "Phase4_v2_development_semantic_PPV",
+        "Value": baseline_ppv,
+    },
+    {
+        "Metric": "Phase4_v3_apparent_development_PPV",
+        "Value": v3_ppv,
+    },
+    {
+        "Metric": "Phase4_v3_apparent_development_FP_rate",
+        "Value": v3_fp,
+    },
+    {
+        "Metric": "Phase4_v3_reviewed_valid_capture",
+        "Value": apparent_valid_capture,
+    },
+    {
+        "Metric": "Original_Phase4_evidence_rows",
+        "Value": len(
+            old_evidence
+        ),
+    },
+    {
+        "Metric": "Refined_v3_candidate_rows",
+        "Value": len(
+            evidence_v3
+        ),
+    },
+    {
+        "Metric": "Refined_v3_retained_rows",
+        "Value": int(
+            evidence_v3[
+                "Rule_Keep"
+            ].sum()
+        ),
+    },
+    {
+        "Metric": "Heldout_validation_rows",
+        "Value": len(
+            heldout_sample
+        ),
+    },
+    {
+        "Metric": "Development_gate_pass",
+        "Value": development_gate,
+    },
+])
+
+display(summary)
+
+summary.to_csv(
+    PHASE5C_DIR
+    / "Phase5C_Summary_Metrics.csv",
+    index=False,
+)
+
+if development_gate:
+    print(
+        "PASS: v3 meets the configured DEVELOPMENT gate. "
+        "Do not freeze Phase 4 yet; complete held-out validation."
+    )
+else:
+    print(
+        "WARNING: v3 does not yet meet the configured DEVELOPMENT gate. "
+        "Inspect category-level results before held-out validation."
+    )
+
+=== CELL 51 (markdown) ===
+## 26. Freeze Phase 5C development outputs with SHA-256
+
+=== CELL 52 (code) ===
+def sha256_file(path):
+    h = hashlib.sha256()
+
+    with open(
+        path,
+        "rb",
+    ) as handle:
+        while True:
+            chunk = handle.read(
+                1024 * 1024
+            )
+
+            if not chunk:
+                break
+
+            h.update(
+                chunk
+            )
+
+    return h.hexdigest()
+
+
+important_outputs = [
+    TABLE_DIR
+    / "01_Baseline_Performance_By_Category.csv",
+
+    TABLE_DIR
+    / "02_v3_Apparent_Development_Performance.csv",
+
+    TABLE_DIR
+    / "03_v3_Development_Performance_By_Category.csv",
+
+    TABLE_DIR
+    / "04_v3_Component_Ablation.csv",
+
+    TABLE_DIR
+    / "05_v3_Confidence_Recalibration_CV.csv",
+
+    REFINED_DIR
+    / "01_Publication_NLP_Evidence_v3_All.csv",
+
+    REFINED_DIR
+    / "02_Publication_NLP_Evidence_v3_Retained.csv",
+
+    REFINED_DIR
+    / "03_Publication_NLP_Evidence_v3_Rule_Rejected.csv",
+
+    heldout_workbook,
+
+    HELDOUT_DIR
+    / "Recall_Audit_Sentence_Sample.csv",
+
+    PHASE5C_DIR
+    / "Phase5C_Summary_Metrics.csv",
+]
+
+manifest_rows = []
+
+for path in important_outputs:
+    if not path.exists():
+        continue
+
+    manifest_rows.append({
+        "File": str(
+            path
+        ),
+        "Size_Bytes": path.stat().st_size,
+        "SHA256": sha256_file(
+            path
+        ),
+    })
+
+manifest = pd.DataFrame(
+    manifest_rows
+)
+
+manifest.to_csv(
+    PHASE5C_DIR
+    / "Phase5C_Output_Manifest_SHA256.csv",
+    index=False,
+)
+
+run_log = {
+    "phase": "5C_nlp_error_diagnosis_and_phase4_refinement",
+    "run_utc": datetime.now(
+        timezone.utc
+    ).isoformat(),
+    "configuration": CONFIG,
+    "development_records": int(
+        len(
+            nlp_dev
+        )
+    ),
+    "baseline_semantic_ppv": float(
+        baseline_ppv
+    ),
+    "v3_apparent_ppv": (
+        float(
+            v3_ppv
+        )
+        if pd.notna(
+            v3_ppv
+        )
+        else None
+    ),
+    "v3_apparent_fp_rate": (
+        float(
+            v3_fp
+        )
+        if pd.notna(
+            v3_fp
+        )
+        else None
+    ),
+    "refined_candidate_rows": int(
+        len(
+            evidence_v3
+        )
+    ),
+    "refined_retained_rows": int(
+        evidence_v3[
+            "Rule_Keep"
+        ].sum()
+    ),
+    "heldout_validation_rows": int(
+        len(
+            heldout_sample
+        )
+    ),
+    "development_gate_pass": bool(
+        development_gate
+    ),
+}
+
+with open(
+    PHASE5C_DIR
+    / "Phase5C_Run_Log.json",
+    "w",
+) as handle:
+    json.dump(
+        run_log,
+        handle,
+        indent=2,
+    )
+
+display(
+    manifest
+)
+
+print(
+    "PASS: Phase 5C development outputs frozen."
+)
+
+=== CELL 53 (markdown) ===
+# What to do after running this notebook
+
+1. Inspect:
+   - `03_v3_Development_Performance_By_Category.csv`
+   - `04_v3_Component_Ablation.csv`
+   - `Phase5C_Summary_Metrics.csv`
+
+2. Download and independently review:
+   - `heldout_validation/Phase5D_NLP_v3_Heldout_Validation_Workbook.xlsx`
+
+3. Save the completed workbook as:
+   - `Phase5D_NLP_v3_Heldout_Validation_Workbook_COMPLETED.xlsx`
+
+4. Re-run Section 22 to obtain **final held-out semantic PPV and false-positive rate**.
+
+5. If the held-out gate passes, freeze Phase 4 v3 and proceed to genome download/QC.
+
+6. If the held-out gate fails, refine only the failing categories and repeat the held-out cycle.
+
+7. To obtain extraction recall/F1, separately annotate `Recall_Audit_Sentence_Sample.csv` for **all** relevant entities, including entities missed by v3.

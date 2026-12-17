@@ -1,0 +1,8730 @@
+HISTORICAL SOURCE REFERENCE — Phase 05C1
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/05C1_False_Negative_Recovery_and_Rule_Optimization.ipynb
+Original staged SHA-256: 43b6245817bc950d2637aca0952cace34f1f90046fe19809bbab2523050225f7
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 5C.1 — False-Negative Recovery and Rule Optimization
+
+**Project:** Global Genomic Epidemiology of *Klebsiella pneumoniae*  
+**Purpose:** Recover valid NLP evidence that Phase 4 v3 removed too aggressively while preserving the precision gains obtained in Phase 5C.
+
+## Why this notebook exists
+
+Phase 5C improved semantic PPV from about **77.97% to 89.87%**, but reviewed-valid capture fell to about **71%**. The development confusion matrix showed:
+
+- 81 invalid extractions correctly removed;
+- 32 invalid extractions still retained;
+- **116 valid extractions incorrectly removed**;
+- 284 valid extractions retained.
+
+The largest valid-evidence losses occurred in:
+
+- Transmission_Outbreak;
+- Resistance_Gene;
+- Clinical_Outcome;
+- Isolation_Source;
+- Host.
+
+This notebook does **not** use the held-out reviewer labels. It uses only the original Phase 5B/5C reviewed development set to optimize a transparent **v3.1 decision layer**.
+
+## Strategy
+
+1. Reconstruct the v3 development predictions.
+2. Identify exactly which rule families caused false-negative removals.
+3. Separate **hard vetoes** from **soft contextual vetoes**.
+4. Use grouped out-of-fold calibrated probabilities to rescue soft-veto records.
+5. Optimize **category-specific rescue thresholds** subject to a target PPV.
+6. Bootstrap uncertainty.
+7. Apply v3.1 to the complete Phase 4 v3 candidate evidence.
+8. Generate a **fresh untouched held-out validation workbook**.
+9. Do not freeze Phase 4 v3.1 until that independent held-out review passes.
+
+=== CELL 1 (markdown) ===
+## 1. Install dependencies
+
+=== CELL 2 (code) ===
+%pip install -q pandas numpy scipy scikit-learn statsmodels openpyxl pyarrow matplotlib
+
+print("Dependencies installed.")
+
+=== CELL 3 (markdown) ===
+## 2. Mount Google Drive and configure paths
+
+=== CELL 4 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+import json
+import hashlib
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE5B_DIR = (
+    PROJECT_ROOT
+    / "Phase5B_Statistical_Validation"
+)
+
+PHASE5C_DIR = (
+    PROJECT_ROOT
+    / "Phase5C_NLP_Refinement"
+)
+
+PHASE5C1_DIR = (
+    PROJECT_ROOT
+    / "Phase5C1_NLP_Error_Recovery"
+)
+
+TABLE_DIR = PHASE5C1_DIR / "tables"
+FIGURE_DIR = PHASE5C1_DIR / "figures"
+REFINED_DIR = PHASE5C1_DIR / "refined_phase4_v31"
+HELDOUT_DIR = PHASE5C1_DIR / "heldout_validation"
+AUDIT_DIR = PHASE5C1_DIR / "audit"
+
+for d in [
+    PHASE5C1_DIR,
+    TABLE_DIR,
+    FIGURE_DIR,
+    REFINED_DIR,
+    HELDOUT_DIR,
+    AUDIT_DIR,
+]:
+    d.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+CONFIG = {
+    "random_seed": 20260810,
+
+    # Development target for the rescue layer.
+    "target_ppv": 0.90,
+    "preferred_ppv": 0.92,
+
+    # Threshold search.
+    "threshold_grid": [
+        round(x, 2)
+        for x in np.arange(
+            0.50,
+            0.961,
+            0.02,
+        )
+    ],
+
+    # Bootstrap uncertainty.
+    "bootstrap_iterations": 2000,
+    "bootstrap_alpha": 0.05,
+
+    # Fresh held-out validation.
+    "heldout_target_total": 520,
+    "heldout_target_per_category": 40,
+    "heldout_min_per_stratum": 3,
+
+    # Do not automatically freeze based on development performance.
+    "heldout_required_ppv": 0.90,
+    "heldout_max_fp_rate": 0.10,
+}
+
+print("Phase 5C.1:", PHASE5C1_DIR)
+
+=== CELL 5 (markdown) ===
+## 3. Load Phase 5B ground truth and Phase 5C v3 evidence
+
+=== CELL 6 (code) ===
+INPUTS = {
+    "ground_truth": (
+        PHASE5B_DIR
+        / "tables"
+        / "05_Adjudicated_Ground_Truth.csv"
+    ),
+    "v3_all": (
+        PHASE5C_DIR
+        / "refined_phase4"
+        / "01_Publication_NLP_Evidence_v3_All.csv"
+    ),
+    "v3_retained": (
+        PHASE5C_DIR
+        / "refined_phase4"
+        / "02_Publication_NLP_Evidence_v3_Retained.csv"
+    ),
+}
+
+missing = [
+    str(path)
+    for path in INPUTS.values()
+    if not path.exists()
+]
+
+if missing:
+    raise FileNotFoundError(
+        "Missing required Phase 5C.1 input(s):\n"
+        + "\n".join(missing)
+    )
+
+ground_truth = pd.read_csv(
+    INPUTS["ground_truth"],
+    low_memory=False,
+)
+
+v3_all = pd.read_csv(
+    INPUTS["v3_all"],
+    low_memory=False,
+)
+
+v3_retained = pd.read_csv(
+    INPUTS["v3_retained"],
+    low_memory=False,
+)
+
+print("Ground truth:", f"{len(ground_truth):,}")
+print("v3 candidate evidence:", f"{len(v3_all):,}")
+print("v3 retained evidence:", f"{len(v3_retained):,}")
+
+=== CELL 7 (markdown) ===
+## 4. Helper functions
+
+=== CELL 8 (code) ===
+def clean_text(value):
+    if pd.isna(value):
+        return ""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value).strip(),
+    )
+
+
+def lower_text(value):
+    return clean_text(
+        value
+    ).casefold()
+
+
+def normalize_id(value):
+    value = clean_text(
+        value
+    )
+
+    return value if value else None
+
+
+def parse_reasons(value):
+    text = clean_text(
+        value
+    )
+
+    if not text:
+        return []
+
+    return [
+        item.strip()
+        for item in text.split("|")
+        if item.strip()
+    ]
+
+
+def safe_bool(value):
+    if pd.isna(value):
+        return False
+
+    if isinstance(
+        value,
+        (bool, np.bool_),
+    ):
+        return bool(value)
+
+    return str(
+        value
+    ).strip().casefold() in {
+        "true",
+        "1",
+        "yes",
+        "y",
+    }
+
+
+def wilson(successes, total):
+    from statsmodels.stats.proportion import proportion_confint
+
+    if total == 0:
+        return np.nan, np.nan, np.nan
+
+    value = successes / total
+
+    low, high = proportion_confint(
+        successes,
+        total,
+        alpha=0.05,
+        method="wilson",
+    )
+
+    return value, low, high
+
+=== CELL 9 (markdown) ===
+## 5. Build the reviewed NLP development set
+
+=== CELL 10 (code) ===
+dev = ground_truth.loc[
+    ground_truth[
+        "Validation_Domain"
+    ].eq("Publication_NLP")
+    & ground_truth[
+        "Final_Decision"
+    ].notna()
+].copy()
+
+dev["Gold_Valid"] = (
+    dev[
+        "Final_Decision"
+    ].isin([
+        "Accept",
+        "Correct",
+    ])
+)
+
+dev["Gold_FP"] = (
+    dev[
+        "Final_Decision"
+    ].eq("Reject")
+)
+
+dev["Gold_Exact"] = (
+    dev[
+        "Final_Decision"
+    ].eq("Accept")
+)
+
+dev["Gold_Corrected"] = (
+    dev[
+        "Final_Decision"
+    ].eq("Correct")
+)
+
+print("Reviewed NLP development rows:", f"{len(dev):,}")
+
+display(
+    dev[
+        "Final_Decision"
+    ].value_counts(
+        dropna=False
+    )
+)
+
+=== CELL 11 (markdown) ===
+## 6. Link development rows to v3 candidate rows
+
+The exact v3 evidence ID may differ from the original Phase 4 evidence ID, so matching uses:
+
+`PMID + Evidence_Category + Sentence_Text + candidate`
+
+with a fallback to:
+
+`PMID + Evidence_Category + Sentence_Text`.
+
+=== CELL 12 (code) ===
+def evidence_key(
+    pmid,
+    category,
+    sentence,
+    candidate,
+):
+    return "||".join([
+        lower_text(
+            pmid
+        ),
+        lower_text(
+            category
+        ),
+        lower_text(
+            sentence
+        ),
+        lower_text(
+            candidate
+        ),
+    ])
+
+
+def sentence_key(
+    pmid,
+    category,
+    sentence,
+):
+    return "||".join([
+        lower_text(
+            pmid
+        ),
+        lower_text(
+            category
+        ),
+        lower_text(
+            sentence
+        ),
+    ])
+
+
+v3_all["_Evidence_Key"] = v3_all.apply(
+    lambda r: evidence_key(
+        r.get("PMID"),
+        r.get("Evidence_Category"),
+        r.get("Sentence_Text"),
+        r.get("Matched_Terms"),
+    ),
+    axis=1,
+)
+
+v3_all["_Sentence_Key"] = v3_all.apply(
+    lambda r: sentence_key(
+        r.get("PMID"),
+        r.get("Evidence_Category"),
+        r.get("Sentence_Text"),
+    ),
+    axis=1,
+)
+
+dev["_Evidence_Key"] = dev.apply(
+    lambda r: evidence_key(
+        r.get("PMID"),
+        r.get("Evidence_Category"),
+        r.get("Evidence_Text"),
+        r.get("Candidate_Value"),
+    ),
+    axis=1,
+)
+
+dev["_Sentence_Key"] = dev.apply(
+    lambda r: sentence_key(
+        r.get("PMID"),
+        r.get("Evidence_Category"),
+        r.get("Evidence_Text"),
+    ),
+    axis=1,
+)
+
+# Exact candidate match first.
+exact_cols = [
+    "_Evidence_Key",
+    "Phase4_v3_Evidence_ID",
+    "Rule_Keep",
+    "Rule_Reasons",
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+    "NLP_v3_Raw_Score",
+    "NLP_v3_Calibrated_Probability",
+    "NLP_v3_Final_Score",
+    "Validation_Status",
+]
+
+v3_exact = (
+    v3_all[
+        exact_cols
+    ]
+    .drop_duplicates(
+        "_Evidence_Key"
+    )
+)
+
+dev_linked = dev.merge(
+    v3_exact,
+    on="_Evidence_Key",
+    how="left",
+    validate="many_to_one",
+)
+
+# Fallback by sentence/category where exact candidate normalization changed.
+missing_match = dev_linked[
+    "Phase4_v3_Evidence_ID"
+].isna()
+
+if missing_match.any():
+    fallback_cols = [
+        "_Sentence_Key",
+        "Phase4_v3_Evidence_ID",
+        "Rule_Keep",
+        "Rule_Reasons",
+        "Has_Target_Anchor",
+        "Non_Target_Conflict",
+        "Negation_Flag",
+        "Assertion_Cue",
+        "Background_Cue",
+        "NLP_v3_Raw_Score",
+        "NLP_v3_Calibrated_Probability",
+        "NLP_v3_Final_Score",
+        "Validation_Status",
+    ]
+
+    fallback = (
+        v3_all[
+            fallback_cols
+        ]
+        .sort_values(
+            "NLP_v3_Final_Score",
+            ascending=False,
+        )
+        .drop_duplicates(
+            "_Sentence_Key"
+        )
+    )
+
+    rescue = (
+        dev_linked.loc[
+            missing_match,
+            [
+                "Validation_Record_ID",
+                "_Sentence_Key",
+            ],
+        ]
+        .merge(
+            fallback,
+            on="_Sentence_Key",
+            how="left",
+        )
+        .set_index(
+            "Validation_Record_ID"
+        )
+    )
+
+    for column in fallback_cols[1:]:
+        dev_linked.loc[
+            missing_match,
+            column,
+        ] = (
+            dev_linked.loc[
+                missing_match,
+                "Validation_Record_ID",
+            ]
+            .map(
+                rescue[
+                    column
+                ]
+            )
+        )
+
+dev_linked["Rule_Keep"] = (
+    dev_linked[
+        "Rule_Keep"
+    ].map(
+        safe_bool
+    )
+)
+
+for col in [
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+]:
+    dev_linked[col] = (
+        dev_linked[col]
+        .map(
+            safe_bool
+        )
+    )
+
+for col in [
+    "NLP_v3_Raw_Score",
+    "NLP_v3_Calibrated_Probability",
+    "NLP_v3_Final_Score",
+]:
+    dev_linked[col] = pd.to_numeric(
+        dev_linked[col],
+        errors="coerce",
+    )
+
+print(
+    "Development rows linked to v3:",
+    f"{dev_linked['Phase4_v3_Evidence_ID'].notna().sum():,}",
+    "/",
+    f"{len(dev_linked):,}",
+)
+
+unlinked = dev_linked.loc[
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].isna()
+].copy()
+
+unlinked.to_csv(
+    AUDIT_DIR
+    / "01_Unlinked_Development_Records.csv",
+    index=False,
+)
+
+if len(unlinked):
+    print(
+        "WARNING:",
+        len(unlinked),
+        "development rows could not be linked to v3 candidates."
+    )
+
+=== CELL 13 (markdown) ===
+## 7. Confirm the Phase 5C v3 development performance
+
+=== CELL 14 (code) ===
+linked_eval = dev_linked.loc[
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].notna()
+].copy()
+
+v3_selected = linked_eval.loc[
+    linked_eval[
+        "Rule_Keep"
+    ]
+]
+
+v3_ppv = (
+    v3_selected[
+        "Gold_Valid"
+    ].mean()
+)
+
+v3_valid_capture = (
+    v3_selected[
+        "Gold_Valid"
+    ].sum()
+    / linked_eval[
+        "Gold_Valid"
+    ].sum()
+)
+
+v3_fp_rate = (
+    v3_selected[
+        "Gold_FP"
+    ].mean()
+)
+
+print(
+    "v3 apparent PPV:",
+    round(
+        float(v3_ppv),
+        6,
+    ),
+)
+
+print(
+    "v3 reviewed-valid capture:",
+    round(
+        float(v3_valid_capture),
+        6,
+    ),
+)
+
+print(
+    "v3 selected FP rate:",
+    round(
+        float(v3_fp_rate),
+        6,
+    ),
+)
+
+=== CELL 15 (markdown) ===
+## 8. Diagnose the 116-type false-negative loss
+
+A **development false negative** here means a human-validated extraction (`Accept` or `Correct`) that v3 removed.  
+This is not corpus-level extraction recall.
+
+=== CELL 16 (code) ===
+# ============================================================
+# PHASE 5C.1 — LINKAGE DIAGNOSTICS
+# ============================================================
+
+print("Development rows:", f"{len(dev):,}")
+print("v3 candidate rows:", f"{len(v3_all):,}")
+
+print("\nGold decision distribution:")
+display(
+    dev["Final_Decision"]
+    .value_counts(dropna=False)
+)
+
+print("\nGold valid count:")
+print(
+    int(
+        dev["Gold_Valid"].sum()
+    )
+)
+
+print("\nExample development PMIDs:")
+display(
+    dev[
+        [
+            "Validation_Record_ID",
+            "PMID",
+            "Evidence_Category",
+            "Candidate_Value",
+            "Evidence_Text",
+        ]
+    ].head(10)
+)
+
+print("\nExample v3 PMIDs:")
+display(
+    v3_all[
+        [
+            "Phase4_v3_Evidence_ID",
+            "PMID",
+            "Evidence_Category",
+            "Matched_Terms",
+            "Sentence_Text",
+            "Rule_Keep",
+        ]
+    ].head(10)
+)
+
+=== CELL 17 (code) ===
+# ============================================================
+# PHASE 5C.1 — ROBUST DEVELOPMENT → v3 EVIDENCE LINKAGE
+# ============================================================
+
+import re
+import numpy as np
+import pandas as pd
+
+
+# ------------------------------------------------------------
+# Normalization helpers
+# ------------------------------------------------------------
+
+def normalize_scalar(value):
+    if pd.isna(value):
+        return ""
+
+    text = str(value).strip()
+
+    if text.casefold() in {
+        "",
+        "nan",
+        "none",
+        "<na>",
+        "na",
+        "n/a",
+    }:
+        return ""
+
+    return text
+
+
+def normalize_pmid_value(value):
+    """
+    Converts:
+        38081456
+        38081456.0
+        '38081456'
+    all to:
+        '38081456'
+    """
+
+    text = normalize_scalar(value)
+
+    if not text:
+        return ""
+
+    text = re.sub(
+        r"\.0$",
+        "",
+        text,
+    )
+
+    return text
+
+
+def canonical_text_v31(value):
+    text = normalize_scalar(value)
+
+    if not text:
+        return ""
+
+    text = text.casefold()
+
+    # Normalize Unicode-ish punctuation where possible
+    text = (
+        text
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("≤", "<=")
+        .replace("≥", ">=")
+    )
+
+    # Collapse whitespace
+    text = re.sub(
+        r"\s+",
+        " ",
+        text,
+    )
+
+    # Remove harmless terminal punctuation
+    text = text.strip(
+        " \t\r\n.;,"
+    )
+
+    return text
+
+
+def canonical_candidate_v31(value):
+    """
+    Candidate normalization that is more forgiving
+    about semicolon/order formatting.
+    """
+
+    text = canonical_text_v31(value)
+
+    if not text:
+        return ""
+
+    parts = [
+        p.strip()
+        for p in re.split(
+            r"\s*[;|]\s*",
+            text,
+        )
+        if p.strip()
+    ]
+
+    if len(parts) <= 1:
+        return text
+
+    return " || ".join(
+        sorted(set(parts))
+    )
+
+
+# ------------------------------------------------------------
+# Standardize PMID, category, sentence and candidate
+# ------------------------------------------------------------
+
+dev_link = dev.copy()
+v3_link = v3_all.copy()
+
+
+dev_link["_PMID_N"] = (
+    dev_link["PMID"]
+    .map(normalize_pmid_value)
+)
+
+v3_link["_PMID_N"] = (
+    v3_link["PMID"]
+    .map(normalize_pmid_value)
+)
+
+
+dev_link["_CATEGORY_N"] = (
+    dev_link["Evidence_Category"]
+    .map(canonical_text_v31)
+)
+
+v3_link["_CATEGORY_N"] = (
+    v3_link["Evidence_Category"]
+    .map(canonical_text_v31)
+)
+
+
+dev_link["_SENTENCE_N"] = (
+    dev_link["Evidence_Text"]
+    .map(canonical_text_v31)
+)
+
+v3_link["_SENTENCE_N"] = (
+    v3_link["Sentence_Text"]
+    .map(canonical_text_v31)
+)
+
+
+dev_link["_CANDIDATE_N"] = (
+    dev_link["Candidate_Value"]
+    .map(canonical_candidate_v31)
+)
+
+v3_link["_CANDIDATE_N"] = (
+    v3_link["Matched_Terms"]
+    .map(canonical_candidate_v31)
+)
+
+
+# ------------------------------------------------------------
+# Construct multiple linkage keys
+# ------------------------------------------------------------
+
+# Most specific key
+dev_link["_KEY_EXACT"] = (
+    dev_link["_PMID_N"]
+    + "||"
+    + dev_link["_CATEGORY_N"]
+    + "||"
+    + dev_link["_SENTENCE_N"]
+    + "||"
+    + dev_link["_CANDIDATE_N"]
+)
+
+v3_link["_KEY_EXACT"] = (
+    v3_link["_PMID_N"]
+    + "||"
+    + v3_link["_CATEGORY_N"]
+    + "||"
+    + v3_link["_SENTENCE_N"]
+    + "||"
+    + v3_link["_CANDIDATE_N"]
+)
+
+
+# Sentence/category key
+dev_link["_KEY_SENTENCE"] = (
+    dev_link["_PMID_N"]
+    + "||"
+    + dev_link["_CATEGORY_N"]
+    + "||"
+    + dev_link["_SENTENCE_N"]
+)
+
+v3_link["_KEY_SENTENCE"] = (
+    v3_link["_PMID_N"]
+    + "||"
+    + v3_link["_CATEGORY_N"]
+    + "||"
+    + v3_link["_SENTENCE_N"]
+)
+
+
+# PMID-independent fallback.
+# Useful if PMID was blank/malformed in one table.
+dev_link["_KEY_TEXT_ONLY"] = (
+    dev_link["_CATEGORY_N"]
+    + "||"
+    + dev_link["_SENTENCE_N"]
+)
+
+v3_link["_KEY_TEXT_ONLY"] = (
+    v3_link["_CATEGORY_N"]
+    + "||"
+    + v3_link["_SENTENCE_N"]
+)
+
+
+# ------------------------------------------------------------
+# Columns we need from Phase 5C v3
+# ------------------------------------------------------------
+
+V3_COLUMNS = [
+    "Phase4_v3_Evidence_ID",
+    "Rule_Keep",
+    "Rule_Reasons",
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+    "NLP_v3_Raw_Score",
+    "NLP_v3_Calibrated_Probability",
+    "NLP_v3_Final_Score",
+    "Validation_Status",
+]
+
+
+# ------------------------------------------------------------
+# Helper: build one-record-per-key lookup
+# Prefer highest final score if multiple v3 candidates map
+# to the same sentence.
+# ------------------------------------------------------------
+
+v3_link["NLP_v3_Final_Score"] = pd.to_numeric(
+    v3_link["NLP_v3_Final_Score"],
+    errors="coerce",
+)
+
+v3_ranked = (
+    v3_link
+    .sort_values(
+        "NLP_v3_Final_Score",
+        ascending=False,
+        na_position="last",
+    )
+)
+
+
+exact_lookup = (
+    v3_ranked[
+        [
+            "_KEY_EXACT",
+            *V3_COLUMNS,
+        ]
+    ]
+    .drop_duplicates(
+        "_KEY_EXACT",
+        keep="first",
+    )
+)
+
+
+sentence_lookup = (
+    v3_ranked[
+        [
+            "_KEY_SENTENCE",
+            *V3_COLUMNS,
+        ]
+    ]
+    .drop_duplicates(
+        "_KEY_SENTENCE",
+        keep="first",
+    )
+)
+
+
+text_lookup = (
+    v3_ranked[
+        [
+            "_KEY_TEXT_ONLY",
+            *V3_COLUMNS,
+        ]
+    ]
+    .drop_duplicates(
+        "_KEY_TEXT_ONLY",
+        keep="first",
+    )
+)
+
+
+# ------------------------------------------------------------
+# Stage 1 — exact match
+# ------------------------------------------------------------
+
+dev_linked = (
+    dev_link
+    .merge(
+        exact_lookup,
+        on="_KEY_EXACT",
+        how="left",
+        validate="many_to_one",
+    )
+)
+
+dev_linked["Linkage_Method"] = np.where(
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].notna(),
+    "exact_candidate_sentence",
+    pd.NA,
+)
+
+
+# ------------------------------------------------------------
+# Stage 2 — same PMID/category/sentence
+# ------------------------------------------------------------
+
+missing_mask = (
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].isna()
+)
+
+if missing_mask.any():
+
+    fallback = (
+        dev_linked.loc[
+            missing_mask,
+            [
+                "Validation_Record_ID",
+                "_KEY_SENTENCE",
+            ],
+        ]
+        .merge(
+            sentence_lookup,
+            on="_KEY_SENTENCE",
+            how="left",
+            validate="many_to_one",
+        )
+        .set_index(
+            "Validation_Record_ID"
+        )
+    )
+
+    for column in V3_COLUMNS:
+
+        mapping = fallback[
+            column
+        ]
+
+        dev_linked.loc[
+            missing_mask,
+            column,
+        ] = (
+            dev_linked.loc[
+                missing_mask,
+                "Validation_Record_ID",
+            ]
+            .map(mapping)
+        )
+
+    matched_now = (
+        missing_mask
+        & dev_linked[
+            "Phase4_v3_Evidence_ID"
+        ].notna()
+    )
+
+    dev_linked.loc[
+        matched_now,
+        "Linkage_Method",
+    ] = "same_pmid_category_sentence"
+
+
+# ------------------------------------------------------------
+# Stage 3 — category + sentence only
+# ------------------------------------------------------------
+
+missing_mask = (
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].isna()
+)
+
+if missing_mask.any():
+
+    fallback = (
+        dev_linked.loc[
+            missing_mask,
+            [
+                "Validation_Record_ID",
+                "_KEY_TEXT_ONLY",
+            ],
+        ]
+        .merge(
+            text_lookup,
+            on="_KEY_TEXT_ONLY",
+            how="left",
+            validate="many_to_one",
+        )
+        .set_index(
+            "Validation_Record_ID"
+        )
+    )
+
+    for column in V3_COLUMNS:
+
+        mapping = fallback[
+            column
+        ]
+
+        dev_linked.loc[
+            missing_mask,
+            column,
+        ] = (
+            dev_linked.loc[
+                missing_mask,
+                "Validation_Record_ID",
+            ]
+            .map(mapping)
+        )
+
+    matched_now = (
+        missing_mask
+        & dev_linked[
+            "Phase4_v3_Evidence_ID"
+        ].notna()
+    )
+
+    dev_linked.loc[
+        matched_now,
+        "Linkage_Method",
+    ] = "category_sentence_fallback"
+
+
+# ------------------------------------------------------------
+# Normalize Boolean columns
+# ------------------------------------------------------------
+
+def robust_bool(value):
+
+    if pd.isna(value):
+        return False
+
+    if isinstance(
+        value,
+        (bool, np.bool_),
+    ):
+        return bool(value)
+
+    return (
+        str(value)
+        .strip()
+        .casefold()
+        in {
+            "true",
+            "1",
+            "yes",
+            "y",
+        }
+    )
+
+
+for column in [
+    "Rule_Keep",
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+]:
+
+    dev_linked[column] = (
+        dev_linked[column]
+        .map(robust_bool)
+    )
+
+
+for column in [
+    "NLP_v3_Raw_Score",
+    "NLP_v3_Calibrated_Probability",
+    "NLP_v3_Final_Score",
+]:
+
+    dev_linked[column] = pd.to_numeric(
+        dev_linked[column],
+        errors="coerce",
+    )
+
+
+# ------------------------------------------------------------
+# Final linkage diagnostics
+# ------------------------------------------------------------
+
+linked_n = int(
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].notna().sum()
+)
+
+unlinked_n = int(
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].isna().sum()
+)
+
+print(
+    "Development records:",
+    f"{len(dev_linked):,}",
+)
+
+print(
+    "Successfully linked:",
+    f"{linked_n:,}",
+)
+
+print(
+    "Unlinked:",
+    f"{unlinked_n:,}",
+)
+
+print(
+    "Linkage rate:",
+    f"{100 * linked_n / len(dev_linked):.2f}%"
+)
+
+print("\nLinkage methods:")
+
+display(
+    dev_linked[
+        "Linkage_Method"
+    ]
+    .value_counts(
+        dropna=False
+    )
+)
+
+
+# ------------------------------------------------------------
+# Save unmatched records for inspection
+# ------------------------------------------------------------
+
+unlinked = dev_linked.loc[
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].isna()
+].copy()
+
+unlinked.to_csv(
+    AUDIT_DIR
+    / "01_Unlinked_Development_Records.csv",
+    index=False,
+)
+
+if unlinked_n > 0:
+
+    print(
+        "\nWARNING:",
+        unlinked_n,
+        "review records remain unlinked."
+    )
+
+    display(
+        unlinked[
+            [
+                "Validation_Record_ID",
+                "PMID",
+                "Evidence_Category",
+                "Candidate_Value",
+                "Evidence_Text",
+            ]
+        ].head(30)
+    )
+
+else:
+
+    print(
+        "\nPASS: all development records linked to v3 evidence."
+    )
+
+=== CELL 18 (code) ===
+# ============================================================
+# VERIFY THAT THE LINKED SET IS SCIENTIFICALLY PLAUSIBLE
+# ============================================================
+
+linked_eval = dev_linked.loc[
+    dev_linked[
+        "Phase4_v3_Evidence_ID"
+    ].notna()
+].copy()
+
+print(
+    "linked_eval rows:",
+    f"{len(linked_eval):,}",
+)
+
+print(
+    "Gold-valid rows:",
+    f"{int(linked_eval['Gold_Valid'].sum()):,}",
+)
+
+print(
+    "Gold false positives:",
+    f"{int(linked_eval['Gold_FP'].sum()):,}",
+)
+
+print(
+    "v3 Rule_Keep = True:",
+    f"{int(linked_eval['Rule_Keep'].sum()):,}",
+)
+
+print(
+    "v3 Rule_Keep = False:",
+    f"{int((~linked_eval['Rule_Keep']).sum()):,}",
+)
+
+
+reviewed_valid_removed = int(
+    (
+        linked_eval["Gold_Valid"]
+        & ~linked_eval["Rule_Keep"]
+    ).sum()
+)
+
+reviewed_fp_retained = int(
+    (
+        linked_eval["Gold_FP"]
+        & linked_eval["Rule_Keep"]
+    ).sum()
+)
+
+print(
+    "\nReviewed-valid rows removed by v3:",
+    reviewed_valid_removed,
+)
+
+print(
+    "Reviewed false positives retained by v3:",
+    reviewed_fp_retained,
+)
+
+=== CELL 19 (code) ===
+# ============================================================
+# PHASE 5C.1 — ROBUST FALSE-NEGATIVE ERROR DIAGNOSIS
+# ============================================================
+
+false_negatives = linked_eval.loc[
+    linked_eval["Gold_Valid"]
+    & ~linked_eval["Rule_Keep"]
+].copy()
+
+false_positives_retained = linked_eval.loc[
+    linked_eval["Gold_FP"]
+    & linked_eval["Rule_Keep"]
+].copy()
+
+
+print(
+    "Reviewed-valid rows removed by v3:",
+    f"{len(false_negatives):,}",
+)
+
+print(
+    "Reviewed false positives retained by v3:",
+    f"{len(false_positives_retained):,}",
+)
+
+
+# ------------------------------------------------------------
+# Build reason-level long table
+# ------------------------------------------------------------
+
+reason_rows = []
+
+for _, row in false_negatives.iterrows():
+
+    reasons = parse_reasons(
+        row.get(
+            "Rule_Reasons"
+        )
+    )
+
+    if not reasons:
+        reasons = [
+            "no_explicit_reason"
+        ]
+
+    for reason in reasons:
+
+        reason_rows.append({
+            "Validation_Record_ID":
+                row.get(
+                    "Validation_Record_ID"
+                ),
+
+            "Evidence_Category":
+                row.get(
+                    "Evidence_Category"
+                ),
+
+            "Reason":
+                reason,
+
+            "Candidate_Value":
+                row.get(
+                    "Candidate_Value"
+                ),
+
+            "Evidence_Text":
+                row.get(
+                    "Evidence_Text"
+                ),
+
+            "Rule_Keep":
+                row.get(
+                    "Rule_Keep"
+                ),
+
+            "NLP_v3_Raw_Score":
+                row.get(
+                    "NLP_v3_Raw_Score"
+                ),
+
+            "Calibrated_Probability":
+                row.get(
+                    "NLP_v3_Calibrated_Probability"
+                ),
+
+            "NLP_v3_Final_Score":
+                row.get(
+                    "NLP_v3_Final_Score"
+                ),
+
+            "Linkage_Method":
+                row.get(
+                    "Linkage_Method"
+                ),
+        })
+
+
+# ------------------------------------------------------------
+# IMPORTANT:
+# give empty DataFrame explicit columns
+# ------------------------------------------------------------
+
+FALSE_NEGATIVE_REASON_COLUMNS = [
+    "Validation_Record_ID",
+    "Evidence_Category",
+    "Reason",
+    "Candidate_Value",
+    "Evidence_Text",
+    "Rule_Keep",
+    "NLP_v3_Raw_Score",
+    "Calibrated_Probability",
+    "NLP_v3_Final_Score",
+    "Linkage_Method",
+]
+
+false_negative_reasons = pd.DataFrame(
+    reason_rows,
+    columns=FALSE_NEGATIVE_REASON_COLUMNS,
+)
+
+
+# ------------------------------------------------------------
+# Aggregate reason table safely
+# ------------------------------------------------------------
+
+if false_negative_reasons.empty:
+
+    reason_summary = pd.DataFrame(
+        columns=[
+            "Evidence_Category",
+            "Reason",
+            "Valid_Removed_N",
+        ]
+    )
+
+    print(
+        "\nNo false-negative rule triggers detected."
+    )
+
+else:
+
+    reason_summary = (
+        false_negative_reasons
+        .groupby(
+            [
+                "Evidence_Category",
+                "Reason",
+            ],
+            dropna=False,
+        )
+        .size()
+        .reset_index(
+            name="Valid_Removed_N"
+        )
+        .sort_values(
+            [
+                "Valid_Removed_N",
+                "Evidence_Category",
+            ],
+            ascending=[
+                False,
+                True,
+            ],
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+display(
+    reason_summary.head(
+        100
+    )
+)
+
+
+# ------------------------------------------------------------
+# Category summary
+# ------------------------------------------------------------
+
+if not false_negatives.empty:
+
+    false_negative_category_summary = (
+        false_negatives
+        .groupby(
+            "Evidence_Category",
+            dropna=False,
+        )
+        .size()
+        .reset_index(
+            name="Valid_Removed_N"
+        )
+        .sort_values(
+            "Valid_Removed_N",
+            ascending=False,
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+else:
+
+    false_negative_category_summary = pd.DataFrame(
+        columns=[
+            "Evidence_Category",
+            "Valid_Removed_N",
+        ]
+    )
+
+
+print(
+    "\nFalse-negative losses by category:"
+)
+
+display(
+    false_negative_category_summary
+)
+
+
+# ------------------------------------------------------------
+# Export
+# ------------------------------------------------------------
+
+false_negatives.to_csv(
+    AUDIT_DIR
+    / "02_v3_Reviewed_Valid_Removed.csv",
+    index=False,
+)
+
+false_positives_retained.to_csv(
+    AUDIT_DIR
+    / "03_v3_False_Positives_Retained.csv",
+    index=False,
+)
+
+false_negative_reasons.to_csv(
+    AUDIT_DIR
+    / "02b_v3_Reviewed_Valid_Removed_Long.csv",
+    index=False,
+)
+
+reason_summary.to_csv(
+    TABLE_DIR
+    / "01_False_Negative_Rule_Triggers.csv",
+    index=False,
+)
+
+false_negative_category_summary.to_csv(
+    TABLE_DIR
+    / "01b_False_Negative_By_Category.csv",
+    index=False,
+)
+
+
+print(
+    "\nPASS: false-negative diagnostic tables generated."
+)
+
+=== CELL 20 (code) ===
+# ============================================================
+# PHASE 5C.1 — CLASSIFY HARD VS SOFT VETOES
+# ============================================================
+
+# Hard vetoes:
+# These should generally NOT be rescued only because a model score is high.
+HARD_REASON_PATTERNS = [
+    "explicit_non_target_organism",
+    "sequence_type_linked_to_non_target",
+    "no_named_geography",
+    "blood_term_is_biological_process",
+    "negated_assertion",
+]
+
+# Soft vetoes:
+# These may reject genuine evidence when the relation is expressed
+# more flexibly than the original v3 lexical rule expected.
+SOFT_REASON_PATTERNS = [
+    "host_not_linked_to_isolate_or_sample",
+    "source_not_linked_to_isolation_or_sampling",
+    "generic_or_non_event_transmission_term",
+    "gene_not_asserted_as_detected_or_carried",
+    "gene_term_from_method_or_selective_media",
+    "clinical_outcome_without_patient_context",
+    "background_or_method_statement",
+    "infection_status_without_subject",
+    "antibiotic_without_AST_context",
+]
+
+
+def classify_vetoes(reason_text):
+    reasons = parse_reasons(reason_text)
+
+    hard = [
+        reason
+        for reason in reasons
+        if any(
+            pattern in reason
+            for pattern in HARD_REASON_PATTERNS
+        )
+    ]
+
+    soft = [
+        reason
+        for reason in reasons
+        if any(
+            pattern in reason
+            for pattern in SOFT_REASON_PATTERNS
+        )
+    ]
+
+    other = [
+        reason
+        for reason in reasons
+        if reason not in hard
+        and reason not in soft
+    ]
+
+    return hard, soft, other
+
+
+classified = linked_eval["Rule_Reasons"].map(
+    classify_vetoes
+)
+
+linked_eval["Hard_Veto_Reasons"] = classified.map(
+    lambda x: " | ".join(x[0])
+)
+
+linked_eval["Soft_Veto_Reasons"] = classified.map(
+    lambda x: " | ".join(x[1])
+)
+
+linked_eval["Other_Veto_Reasons"] = classified.map(
+    lambda x: " | ".join(x[2])
+)
+
+linked_eval["Hard_Veto"] = (
+    linked_eval["Hard_Veto_Reasons"].ne("")
+)
+
+linked_eval["Soft_Veto"] = (
+    linked_eval["Soft_Veto_Reasons"].ne("")
+)
+
+
+print("Hard/soft veto distribution:")
+
+display(
+    linked_eval[
+        ["Hard_Veto", "Soft_Veto"]
+    ]
+    .value_counts(dropna=False)
+    .reset_index(name="N")
+)
+
+
+# ------------------------------------------------------------
+# Inspect how many VALID records were removed by hard vs soft rules
+# ------------------------------------------------------------
+
+valid_removed_veto_summary = (
+    linked_eval.loc[
+        linked_eval["Gold_Valid"]
+        & ~linked_eval["Rule_Keep"]
+    ]
+    .groupby(
+        ["Hard_Veto", "Soft_Veto"],
+        dropna=False
+    )
+    .size()
+    .reset_index(name="Valid_Removed_N")
+)
+
+print("\nValid removed records by veto type:")
+
+display(valid_removed_veto_summary)
+
+
+# ------------------------------------------------------------
+# Inspect rejected/invalid evidence by veto type
+# ------------------------------------------------------------
+
+invalid_veto_summary = (
+    linked_eval.loc[
+        linked_eval["Gold_FP"]
+    ]
+    .groupby(
+        ["Hard_Veto", "Soft_Veto"],
+        dropna=False
+    )
+    .size()
+    .reset_index(name="Invalid_N")
+)
+
+print("\nGold false positives by veto type:")
+
+display(invalid_veto_summary)
+
+
+# ------------------------------------------------------------
+# Save audit
+# ------------------------------------------------------------
+
+linked_eval.to_csv(
+    AUDIT_DIR / "04_Linked_Evidence_With_Veto_Classification.csv",
+    index=False,
+)
+
+print("\nPASS: hard/soft veto classification completed.")
+
+=== CELL 21 (code) ===
+# ============================================================
+# PHASE 5C.1 — GROUPED OUT-OF-FOLD CONFIDENCE MODEL
+# ============================================================
+
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import GroupKFold, cross_val_predict
+from sklearn.metrics import roc_auc_score, brier_score_loss
+
+model_df = linked_eval.copy()
+
+# ------------------------------------------------------------
+# Original pipeline confidence
+# ------------------------------------------------------------
+
+model_df["Original_Confidence"] = (
+    pd.to_numeric(
+        model_df["Confidence_Score"],
+        errors="coerce",
+    )
+)
+
+median_conf = model_df[
+    "Original_Confidence"
+].median()
+
+if pd.isna(median_conf):
+    median_conf = 0.66
+
+model_df["Original_Confidence"] = (
+    model_df["Original_Confidence"]
+    .fillna(median_conf)
+)
+
+
+# ------------------------------------------------------------
+# Candidate present in evidence sentence
+# ------------------------------------------------------------
+
+model_df["Candidate_In_Sentence"] = model_df.apply(
+    lambda r: (
+        canonical_text_v31(
+            r["Candidate_Value"]
+        )
+        in canonical_text_v31(
+            r["Evidence_Text"]
+        )
+        if canonical_text_v31(
+            r["Candidate_Value"]
+        )
+        else False
+    ),
+    axis=1,
+)
+
+
+# ------------------------------------------------------------
+# Numeric / Boolean features
+# ------------------------------------------------------------
+
+numeric_features = [
+    "Original_Confidence",
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+    "Candidate_In_Sentence",
+    "Hard_Veto",
+    "Soft_Veto",
+]
+
+for column in numeric_features:
+
+    if column not in model_df.columns:
+        model_df[column] = 0
+
+    model_df[column] = (
+        model_df[column]
+        .fillna(False)
+        .astype(float)
+    )
+
+
+# ------------------------------------------------------------
+# Categorical features
+# ------------------------------------------------------------
+
+categorical_features = [
+    "Evidence_Category",
+    "Source_Type",
+]
+
+for column in categorical_features:
+
+    if column not in model_df.columns:
+        model_df[column] = "Missing"
+
+    model_df[column] = (
+        model_df[column]
+        .fillna("Missing")
+        .astype(str)
+    )
+
+
+# ------------------------------------------------------------
+# Design matrix
+# ------------------------------------------------------------
+
+X = model_df[
+    numeric_features
+    + categorical_features
+]
+
+y = (
+    model_df["Gold_Valid"]
+    .astype(int)
+)
+
+
+# ------------------------------------------------------------
+# Group by PMID to avoid leakage between sentences
+# from the same publication
+# ------------------------------------------------------------
+
+groups = (
+    model_df["PMID"]
+    .fillna(
+        model_df["Validation_Record_ID"]
+    )
+    .astype(str)
+)
+
+
+# ------------------------------------------------------------
+# Transparent logistic calibration model
+# ------------------------------------------------------------
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        (
+            "categorical",
+            OneHotEncoder(
+                handle_unknown="ignore"
+            ),
+            categorical_features,
+        ),
+        (
+            "numeric",
+            "passthrough",
+            numeric_features,
+        ),
+    ]
+)
+
+calibrator = Pipeline(
+    steps=[
+        (
+            "preprocessor",
+            preprocessor,
+        ),
+        (
+            "classifier",
+            LogisticRegression(
+                max_iter=3000,
+                class_weight="balanced",
+                random_state=20260810,
+            ),
+        ),
+    ]
+)
+
+
+# ------------------------------------------------------------
+# Grouped cross-validation
+# ------------------------------------------------------------
+
+unique_groups = groups.nunique()
+
+n_splits = min(
+    5,
+    unique_groups,
+)
+
+if n_splits < 2:
+    raise RuntimeError(
+        "Not enough independent PMID groups for grouped CV."
+    )
+
+cv = GroupKFold(
+    n_splits=n_splits
+)
+
+oof_probability = cross_val_predict(
+    calibrator,
+    X,
+    y,
+    groups=groups,
+    cv=cv,
+    method="predict_proba",
+)[:, 1]
+
+
+model_df["OOF_Probability"] = (
+    oof_probability
+)
+
+
+# ------------------------------------------------------------
+# Diagnostics
+# ------------------------------------------------------------
+
+oof_auc = roc_auc_score(
+    y,
+    oof_probability,
+)
+
+oof_brier = brier_score_loss(
+    y,
+    oof_probability,
+)
+
+print(
+    "Grouped OOF ROC-AUC:",
+    round(
+        float(oof_auc),
+        4
+    ),
+)
+
+print(
+    "Grouped OOF Brier score:",
+    round(
+        float(oof_brier),
+        4
+    ),
+)
+
+
+# ------------------------------------------------------------
+# Fit final model after OOF estimation
+# ------------------------------------------------------------
+
+calibrator.fit(
+    X,
+    y,
+)
+
+
+# ------------------------------------------------------------
+# Merge OOF probabilities back into linked_eval
+# ------------------------------------------------------------
+
+linked_eval = linked_eval.merge(
+    model_df[
+        [
+            "Validation_Record_ID",
+            "OOF_Probability",
+        ]
+    ],
+    on="Validation_Record_ID",
+    how="left",
+    validate="one_to_one",
+)
+
+
+# ------------------------------------------------------------
+# Save
+# ------------------------------------------------------------
+
+model_df[
+    [
+        "Validation_Record_ID",
+        "Evidence_Category",
+        "Gold_Valid",
+        "Gold_FP",
+        "Rule_Keep",
+        "Hard_Veto",
+        "Soft_Veto",
+        "OOF_Probability",
+    ]
+].to_csv(
+    AUDIT_DIR
+    / "05_Development_OOF_Probabilities.csv",
+    index=False,
+)
+
+print("\nPASS: grouped OOF calibration completed.")
+
+=== CELL 22 (code) ===
+# ============================================================
+# PHASE 5C.1 — CATEGORY-SPECIFIC SOFT-VETO RESCUE OPTIMIZATION
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+TARGET_PPV = 0.90
+
+# Require some empirical support before selecting an independent
+# category threshold. Smaller categories will use the global threshold.
+MIN_CATEGORY_RESCUE_ROWS = 10
+
+# Threshold grid
+THRESHOLD_GRID = np.round(
+    np.arange(
+        0.50,
+        0.951,
+        0.01,
+    ),
+    2,
+)
+
+
+# ------------------------------------------------------------
+# Ensure clean Boolean/numeric fields
+# ------------------------------------------------------------
+
+for col in [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+]:
+    linked_eval[col] = (
+        linked_eval[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+linked_eval["OOF_Probability"] = pd.to_numeric(
+    linked_eval["OOF_Probability"],
+    errors="coerce",
+)
+
+
+# ------------------------------------------------------------
+# Baseline v3 metrics
+# ------------------------------------------------------------
+
+def calculate_metrics(df, keep_col):
+
+    keep = df[keep_col].fillna(False).astype(bool)
+    valid = df["Gold_Valid"].fillna(False).astype(bool)
+
+    tp = int(
+        (keep & valid).sum()
+    )
+
+    fp = int(
+        (keep & ~valid).sum()
+    )
+
+    fn = int(
+        (~keep & valid).sum()
+    )
+
+    tn = int(
+        (~keep & ~valid).sum()
+    )
+
+    ppv = (
+        tp / (tp + fp)
+        if (tp + fp) > 0
+        else np.nan
+    )
+
+    sensitivity = (
+        tp / (tp + fn)
+        if (tp + fn) > 0
+        else np.nan
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp) > 0
+        else np.nan
+    )
+
+    f1 = (
+        2 * ppv * sensitivity
+        / (ppv + sensitivity)
+        if (
+            pd.notna(ppv)
+            and pd.notna(sensitivity)
+            and (ppv + sensitivity) > 0
+        )
+        else np.nan
+    )
+
+    return {
+        "TP": tp,
+        "FP": fp,
+        "FN": fn,
+        "TN": tn,
+        "PPV": ppv,
+        "Sensitivity": sensitivity,
+        "Specificity": specificity,
+        "F1": f1,
+        "Retained_N": int(keep.sum()),
+    }
+
+
+baseline_metrics = calculate_metrics(
+    linked_eval,
+    "Rule_Keep",
+)
+
+print("v3 baseline development performance:")
+display(
+    pd.DataFrame(
+        [baseline_metrics]
+    )
+)
+
+
+# ------------------------------------------------------------
+# Define rescue-eligible records
+#
+# IMPORTANT:
+# - currently rejected by v3
+# - soft veto exists
+# - NO hard veto
+# ------------------------------------------------------------
+
+linked_eval["Rescue_Eligible"] = (
+    ~linked_eval["Rule_Keep"]
+    & linked_eval["Soft_Veto"]
+    & ~linked_eval["Hard_Veto"]
+)
+
+
+eligible = linked_eval.loc[
+    linked_eval["Rescue_Eligible"]
+].copy()
+
+
+print(
+    "\nSoft-veto rescue-eligible records:",
+    f"{len(eligible):,}",
+)
+
+print(
+    "Gold-valid among eligible:",
+    f"{int(eligible['Gold_Valid'].sum()):,}",
+)
+
+print(
+    "Gold-invalid among eligible:",
+    f"{int((~eligible['Gold_Valid']).sum()):,}",
+)
+
+
+display(
+    eligible.groupby(
+        "Evidence_Category",
+        dropna=False,
+    )
+    .agg(
+        Eligible_N=(
+            "Validation_Record_ID",
+            "size",
+        ),
+        Valid_N=(
+            "Gold_Valid",
+            "sum",
+        ),
+    )
+    .sort_values(
+        "Eligible_N",
+        ascending=False,
+    )
+)
+
+
+# ------------------------------------------------------------
+# Function to evaluate a rescue threshold
+# ------------------------------------------------------------
+
+def evaluate_rescue_threshold(
+    df,
+    threshold,
+    category=None,
+):
+
+    temp = df.copy()
+
+    rescue = (
+        temp["Rescue_Eligible"]
+        & temp["OOF_Probability"].ge(
+            threshold
+        )
+    )
+
+    if category is not None:
+
+        rescue = (
+            rescue
+            & temp["Evidence_Category"].eq(
+                category
+            )
+        )
+
+    temp["_TEMP_KEEP"] = (
+        temp["Rule_Keep"]
+        | rescue
+    )
+
+    metrics = calculate_metrics(
+        temp,
+        "_TEMP_KEEP",
+    )
+
+    metrics.update({
+        "Threshold": threshold,
+        "Category": (
+            category
+            if category is not None
+            else "__GLOBAL__"
+        ),
+        "Rescued_N": int(
+            rescue.sum()
+        ),
+        "Rescued_Valid_N": int(
+            (
+                rescue
+                & temp["Gold_Valid"]
+            ).sum()
+        ),
+        "Rescued_Invalid_N": int(
+            (
+                rescue
+                & ~temp["Gold_Valid"]
+            ).sum()
+        ),
+    })
+
+    return metrics
+
+
+# ------------------------------------------------------------
+# GLOBAL threshold search
+# ------------------------------------------------------------
+
+global_results = []
+
+for threshold in THRESHOLD_GRID:
+
+    global_results.append(
+        evaluate_rescue_threshold(
+            linked_eval,
+            threshold,
+        )
+    )
+
+
+global_threshold_results = pd.DataFrame(
+    global_results
+)
+
+
+# Valid thresholds must satisfy target PPV
+global_valid = global_threshold_results.loc[
+    global_threshold_results["PPV"].ge(
+        TARGET_PPV
+    )
+].copy()
+
+
+if global_valid.empty:
+
+    print(
+        "\nWARNING: No global rescue threshold achieved "
+        f"PPV >= {TARGET_PPV:.2f}."
+    )
+
+    # Conservative fallback:
+    # threshold giving maximum PPV
+    global_selected = (
+        global_threshold_results
+        .sort_values(
+            [
+                "PPV",
+                "Sensitivity",
+                "Threshold",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+            ],
+        )
+        .iloc[0]
+    )
+
+else:
+
+    # Among thresholds satisfying PPV target,
+    # maximize sensitivity/capture.
+    global_selected = (
+        global_valid
+        .sort_values(
+            [
+                "Sensitivity",
+                "F1",
+                "PPV",
+                "Threshold",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+                False,
+            ],
+        )
+        .iloc[0]
+    )
+
+
+GLOBAL_RESCUE_THRESHOLD = float(
+    global_selected["Threshold"]
+)
+
+
+print(
+    "\nSelected global rescue threshold:",
+    GLOBAL_RESCUE_THRESHOLD,
+)
+
+display(
+    pd.DataFrame(
+        [global_selected]
+    )
+)
+
+
+# ------------------------------------------------------------
+# CATEGORY-SPECIFIC threshold search
+# ------------------------------------------------------------
+
+category_threshold_records = []
+
+categories = sorted(
+    eligible[
+        "Evidence_Category"
+    ]
+    .dropna()
+    .astype(str)
+    .unique()
+)
+
+
+for category in categories:
+
+    category_eligible = eligible.loc[
+        eligible[
+            "Evidence_Category"
+        ].eq(category)
+    ]
+
+    n_category = len(
+        category_eligible
+    )
+
+    valid_category = int(
+        category_eligible[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    invalid_category = (
+        n_category
+        - valid_category
+    )
+
+    # Small categories:
+    # use global threshold rather than overfit.
+    if n_category < MIN_CATEGORY_RESCUE_ROWS:
+
+        category_threshold_records.append({
+            "Evidence_Category":
+                category,
+
+            "Eligible_N":
+                n_category,
+
+            "Eligible_Valid_N":
+                valid_category,
+
+            "Eligible_Invalid_N":
+                invalid_category,
+
+            "Selected_Threshold":
+                GLOBAL_RESCUE_THRESHOLD,
+
+            "Threshold_Source":
+                "global_fallback_small_category",
+        })
+
+        continue
+
+
+    category_search = []
+
+    for threshold in THRESHOLD_GRID:
+
+        # Rescue only this category,
+        # while baseline v3 decisions remain unchanged
+        result = evaluate_rescue_threshold(
+            linked_eval,
+            threshold,
+            category=category,
+        )
+
+        category_search.append(
+            result
+        )
+
+
+    category_search = pd.DataFrame(
+        category_search
+    )
+
+
+    acceptable = category_search.loc[
+        category_search[
+            "PPV"
+        ].ge(TARGET_PPV)
+    ].copy()
+
+
+    if acceptable.empty:
+
+        selected_threshold = (
+            GLOBAL_RESCUE_THRESHOLD
+        )
+
+        source = (
+            "global_fallback_no_category_solution"
+        )
+
+    else:
+
+        selected = (
+            acceptable
+            .sort_values(
+                [
+                    "Rescued_Valid_N",
+                    "Sensitivity",
+                    "PPV",
+                    "Threshold",
+                ],
+                ascending=[
+                    False,
+                    False,
+                    False,
+                    False,
+                ],
+            )
+            .iloc[0]
+        )
+
+        selected_threshold = float(
+            selected[
+                "Threshold"
+            ]
+        )
+
+        source = (
+            "category_optimized"
+        )
+
+
+    category_threshold_records.append({
+        "Evidence_Category":
+            category,
+
+        "Eligible_N":
+            n_category,
+
+        "Eligible_Valid_N":
+            valid_category,
+
+        "Eligible_Invalid_N":
+            invalid_category,
+
+        "Selected_Threshold":
+            selected_threshold,
+
+        "Threshold_Source":
+            source,
+    })
+
+
+category_thresholds = pd.DataFrame(
+    category_threshold_records
+)
+
+
+print(
+    "\nSelected category thresholds:"
+)
+
+display(
+    category_thresholds
+    .sort_values(
+        "Evidence_Category"
+    )
+)
+
+
+# ------------------------------------------------------------
+# Threshold dictionary
+# ------------------------------------------------------------
+
+threshold_map = dict(
+    zip(
+        category_thresholds[
+            "Evidence_Category"
+        ],
+        category_thresholds[
+            "Selected_Threshold"
+        ],
+    )
+)
+
+
+# ------------------------------------------------------------
+# Apply v3.1 rescue decision
+# ------------------------------------------------------------
+
+def get_rescue_threshold(row):
+
+    return threshold_map.get(
+        row["Evidence_Category"],
+        GLOBAL_RESCUE_THRESHOLD,
+    )
+
+
+linked_eval[
+    "v31_Rescue_Threshold"
+] = linked_eval.apply(
+    get_rescue_threshold,
+    axis=1,
+)
+
+
+linked_eval[
+    "v31_Rescue"
+] = (
+    linked_eval[
+        "Rescue_Eligible"
+    ]
+    & linked_eval[
+        "OOF_Probability"
+    ].ge(
+        linked_eval[
+            "v31_Rescue_Threshold"
+        ]
+    )
+)
+
+
+# Hard veto is explicitly protected.
+assert not (
+    linked_eval[
+        "v31_Rescue"
+    ]
+    & linked_eval[
+        "Hard_Veto"
+    ]
+).any()
+
+
+linked_eval[
+    "v31_Keep"
+] = (
+    linked_eval[
+        "Rule_Keep"
+    ]
+    | linked_eval[
+        "v31_Rescue"
+    ]
+)
+
+
+# ------------------------------------------------------------
+# v3.1 metrics
+# ------------------------------------------------------------
+
+v31_metrics = calculate_metrics(
+    linked_eval,
+    "v31_Keep",
+)
+
+
+comparison = pd.DataFrame([
+    {
+        "Model": "v3",
+        **baseline_metrics,
+    },
+    {
+        "Model": "v3.1_soft_veto_rescue",
+        **v31_metrics,
+    },
+])
+
+
+print(
+    "\nv3 vs v3.1 development comparison:"
+)
+
+display(comparison)
+
+
+# ------------------------------------------------------------
+# Rescue diagnostics
+# ------------------------------------------------------------
+
+rescued = linked_eval.loc[
+    linked_eval[
+        "v31_Rescue"
+    ]
+].copy()
+
+
+rescue_summary = (
+    rescued
+    .groupby(
+        "Evidence_Category",
+        dropna=False,
+    )
+    .agg(
+        Rescued_N=(
+            "Validation_Record_ID",
+            "size",
+        ),
+        Rescued_Valid_N=(
+            "Gold_Valid",
+            "sum",
+        ),
+        Mean_OOF_Probability=(
+            "OOF_Probability",
+            "mean",
+        ),
+    )
+    .reset_index()
+)
+
+
+if not rescue_summary.empty:
+
+    rescue_summary[
+        "Rescued_Invalid_N"
+    ] = (
+        rescue_summary[
+            "Rescued_N"
+        ]
+        - rescue_summary[
+            "Rescued_Valid_N"
+        ]
+    )
+
+    rescue_summary[
+        "Rescue_PPV"
+    ] = (
+        rescue_summary[
+            "Rescued_Valid_N"
+        ]
+        / rescue_summary[
+            "Rescued_N"
+        ]
+    )
+
+
+print(
+    "\nRescue performance by category:"
+)
+
+display(
+    rescue_summary
+    .sort_values(
+        "Rescued_N",
+        ascending=False,
+    )
+)
+
+
+# ------------------------------------------------------------
+# Critical development gate
+# ------------------------------------------------------------
+
+development_gate_ppv = (
+    v31_metrics["PPV"]
+    >= TARGET_PPV
+)
+
+development_gate_capture = (
+    v31_metrics["Sensitivity"]
+    >= 0.85
+)
+
+DEVELOPMENT_GATE_PASS = (
+    development_gate_ppv
+    and development_gate_capture
+)
+
+
+print("\n" + "=" * 70)
+
+print(
+    "DEVELOPMENT PPV:",
+    f"{v31_metrics['PPV']:.4f}",
+)
+
+print(
+    "REVIEWED-VALID CAPTURE:",
+    f"{v31_metrics['Sensitivity']:.4f}",
+)
+
+print(
+    "F1:",
+    f"{v31_metrics['F1']:.4f}",
+)
+
+print(
+    "DEVELOPMENT GATE:",
+    (
+        "PASS"
+        if DEVELOPMENT_GATE_PASS
+        else "FAIL"
+    ),
+)
+
+print("=" * 70)
+
+
+# ------------------------------------------------------------
+# Export
+# ------------------------------------------------------------
+
+global_threshold_results.to_csv(
+    TABLE_DIR
+    / "02_Global_Rescue_Threshold_Search.csv",
+    index=False,
+)
+
+category_thresholds.to_csv(
+    TABLE_DIR
+    / "03_Selected_Category_Thresholds.csv",
+    index=False,
+)
+
+comparison.to_csv(
+    TABLE_DIR
+    / "04_v3_v31_Development_Comparison.csv",
+    index=False,
+)
+
+rescue_summary.to_csv(
+    TABLE_DIR
+    / "05_v31_Rescue_Performance_By_Category.csv",
+    index=False,
+)
+
+rescued.to_csv(
+    AUDIT_DIR
+    / "06_v31_Rescued_Development_Evidence.csv",
+    index=False,
+)
+
+linked_eval.to_csv(
+    AUDIT_DIR
+    / "07_v31_Development_Decisions.csv",
+    index=False,
+)
+
+
+print(
+    "\nPASS: category-specific rescue optimization completed."
+)
+
+=== CELL 23 (code) ===
+# ============================================================
+# PHASE 5C.1 — TWO-SIDED v3.1 OPTIMIZATION
+# Rescue valid evidence + prune weak retained evidence
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+
+# ------------------------------------------------------------
+# Targets
+# ------------------------------------------------------------
+
+TARGET_PPV = 0.90
+TARGET_CAPTURE = 0.85
+
+# Search thresholds independently for:
+#   A. already-retained v3 records
+#   B. soft-veto rescue candidates
+#
+# Hard-veto records always remain excluded.
+
+KEEP_THRESHOLD_GRID = np.round(
+    np.arange(0.30, 0.91, 0.01),
+    2,
+)
+
+RESCUE_THRESHOLD_GRID = np.round(
+    np.arange(0.50, 0.96, 0.01),
+    2,
+)
+
+
+# ------------------------------------------------------------
+# Ensure required columns
+# ------------------------------------------------------------
+
+required_cols = [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+    "OOF_Probability",
+    "Evidence_Category",
+]
+
+missing = [
+    col
+    for col in required_cols
+    if col not in linked_eval.columns
+]
+
+if missing:
+    raise ValueError(
+        "Missing columns: "
+        + ", ".join(missing)
+    )
+
+
+for col in [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+]:
+    linked_eval[col] = (
+        linked_eval[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+
+linked_eval["OOF_Probability"] = pd.to_numeric(
+    linked_eval["OOF_Probability"],
+    errors="coerce",
+)
+
+
+if linked_eval["OOF_Probability"].isna().any():
+    raise ValueError(
+        "Missing OOF probabilities detected."
+    )
+
+
+# ------------------------------------------------------------
+# Metric function
+# ------------------------------------------------------------
+
+def metric_from_prediction(df, prediction):
+
+    prediction = pd.Series(
+        prediction,
+        index=df.index,
+    ).astype(bool)
+
+    gold = (
+        df["Gold_Valid"]
+        .astype(bool)
+    )
+
+    tp = int(
+        (prediction & gold).sum()
+    )
+
+    fp = int(
+        (
+            prediction
+            & ~gold
+        ).sum()
+    )
+
+    fn = int(
+        (
+            ~prediction
+            & gold
+        ).sum()
+    )
+
+    tn = int(
+        (
+            ~prediction
+            & ~gold
+        ).sum()
+    )
+
+    ppv = (
+        tp / (tp + fp)
+        if (tp + fp) > 0
+        else np.nan
+    )
+
+    capture = (
+        tp / (tp + fn)
+        if (tp + fn) > 0
+        else np.nan
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp) > 0
+        else np.nan
+    )
+
+    f1 = (
+        2 * ppv * capture
+        / (ppv + capture)
+        if (
+            pd.notna(ppv)
+            and pd.notna(capture)
+            and (ppv + capture) > 0
+        )
+        else np.nan
+    )
+
+    return {
+        "TP": tp,
+        "FP": fp,
+        "FN": fn,
+        "TN": tn,
+        "PPV": ppv,
+        "Reviewed_Valid_Capture": capture,
+        "Specificity": specificity,
+        "F1": f1,
+        "Retained_N": int(
+            prediction.sum()
+        ),
+    }
+
+
+# ------------------------------------------------------------
+# Baseline v3 metrics
+# ------------------------------------------------------------
+
+baseline_v3 = metric_from_prediction(
+    linked_eval,
+    linked_eval["Rule_Keep"],
+)
+
+print("Baseline v3:")
+display(
+    pd.DataFrame(
+        [baseline_v3]
+    )
+)
+
+
+# ============================================================
+# IMPORTANT SPECIAL CASE:
+#
+# Resistance_Gene soft-veto candidates were:
+#
+# 26 eligible
+# 26 valid
+# 0 invalid
+#
+# Therefore the DEVELOPMENT data support rescuing this
+# category wholesale.
+#
+# This remains a development-derived rule and MUST still
+# be tested on fresh held-out evidence.
+# ============================================================
+
+resistance_gene_rescue = (
+    ~linked_eval["Rule_Keep"]
+    & linked_eval["Soft_Veto"]
+    & ~linked_eval["Hard_Veto"]
+    & linked_eval[
+        "Evidence_Category"
+    ].eq("Resistance_Gene")
+)
+
+
+print(
+    "Resistance_Gene forced-development rescue:",
+    int(
+        resistance_gene_rescue.sum()
+    )
+)
+
+print(
+    "Valid:",
+    int(
+        (
+            resistance_gene_rescue
+            & linked_eval["Gold_Valid"]
+        ).sum()
+    )
+)
+
+print(
+    "Invalid:",
+    int(
+        (
+            resistance_gene_rescue
+            & ~linked_eval["Gold_Valid"]
+        ).sum()
+    )
+)
+
+
+# ------------------------------------------------------------
+# Other rescue-eligible rows
+# ------------------------------------------------------------
+
+other_soft_rescue_eligible = (
+    ~linked_eval["Rule_Keep"]
+    & linked_eval["Soft_Veto"]
+    & ~linked_eval["Hard_Veto"]
+    & ~linked_eval[
+        "Evidence_Category"
+    ].eq("Resistance_Gene")
+)
+
+
+# ------------------------------------------------------------
+# Grid search
+#
+# keep_threshold:
+#   v3-retained rows must meet this OOF score.
+#
+# rescue_threshold:
+#   other soft-veto rows must meet this OOF score.
+#
+# Resistance_Gene rescue is separately included.
+# ------------------------------------------------------------
+
+search_rows = []
+
+
+for keep_threshold in KEEP_THRESHOLD_GRID:
+
+    base_keep = (
+        linked_eval["Rule_Keep"]
+        & ~linked_eval["Hard_Veto"]
+        & linked_eval[
+            "OOF_Probability"
+        ].ge(
+            keep_threshold
+        )
+    )
+
+    for rescue_threshold in RESCUE_THRESHOLD_GRID:
+
+        probability_rescue = (
+            other_soft_rescue_eligible
+            & linked_eval[
+                "OOF_Probability"
+            ].ge(
+                rescue_threshold
+            )
+        )
+
+        final_prediction = (
+            base_keep
+            | resistance_gene_rescue
+            | probability_rescue
+        )
+
+        metrics = metric_from_prediction(
+            linked_eval,
+            final_prediction,
+        )
+
+        metrics.update({
+            "Keep_Threshold":
+                keep_threshold,
+
+            "Rescue_Threshold":
+                rescue_threshold,
+
+            "Resistance_Gene_Rescue_N":
+                int(
+                    resistance_gene_rescue.sum()
+                ),
+
+            "Other_Rescue_N":
+                int(
+                    probability_rescue.sum()
+                ),
+
+            "Pruned_From_v3_N":
+                int(
+                    (
+                        linked_eval["Rule_Keep"]
+                        & ~final_prediction
+                    ).sum()
+                ),
+        })
+
+        search_rows.append(
+            metrics
+        )
+
+
+two_sided_search = pd.DataFrame(
+    search_rows
+)
+
+
+print(
+    "Threshold combinations evaluated:",
+    f"{len(two_sided_search):,}",
+)
+
+
+# ------------------------------------------------------------
+# Find combinations satisfying BOTH development targets
+# ------------------------------------------------------------
+
+feasible = two_sided_search.loc[
+    two_sided_search[
+        "PPV"
+    ].ge(
+        TARGET_PPV
+    )
+    & two_sided_search[
+        "Reviewed_Valid_Capture"
+    ].ge(
+        TARGET_CAPTURE
+    )
+].copy()
+
+
+print(
+    "Combinations meeting both targets:",
+    f"{len(feasible):,}"
+)
+
+
+if not feasible.empty:
+
+    # Maximize F1 first.
+    # Then maximize capture.
+    # Then PPV.
+    # Finally use less aggressive pruning.
+    selected_policy = (
+        feasible
+        .sort_values(
+            [
+                "F1",
+                "Reviewed_Valid_Capture",
+                "PPV",
+                "Pruned_From_v3_N",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+                True,
+            ],
+        )
+        .iloc[0]
+    )
+
+    policy_status = (
+        "TARGETS_MET"
+    )
+
+else:
+
+    # If no solution meets both hard targets,
+    # use precision-weighted utility.
+
+    beta = 0.75
+
+    two_sided_search[
+        "F_beta"
+    ] = (
+        (
+            1 + beta**2
+        )
+        * two_sided_search["PPV"]
+        * two_sided_search[
+            "Reviewed_Valid_Capture"
+        ]
+        / (
+            beta**2
+            * two_sided_search["PPV"]
+            + two_sided_search[
+                "Reviewed_Valid_Capture"
+            ]
+        )
+    )
+
+    selected_policy = (
+        two_sided_search
+        .sort_values(
+            [
+                "F_beta",
+                "PPV",
+                "Reviewed_Valid_Capture",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+            ],
+        )
+        .iloc[0]
+    )
+
+    policy_status = (
+        "NO_COMBINATION_MET_BOTH_TARGETS"
+    )
+
+
+print("\nSelected two-sided policy:")
+print("Policy status:", policy_status)
+
+display(
+    pd.DataFrame(
+        [selected_policy]
+    )
+)
+
+
+SELECTED_KEEP_THRESHOLD = float(
+    selected_policy[
+        "Keep_Threshold"
+    ]
+)
+
+SELECTED_RESCUE_THRESHOLD = float(
+    selected_policy[
+        "Rescue_Threshold"
+    ]
+)
+
+
+# ------------------------------------------------------------
+# Apply selected policy
+# ------------------------------------------------------------
+
+linked_eval[
+    "v31b_Base_Keep"
+] = (
+    linked_eval["Rule_Keep"]
+    & ~linked_eval["Hard_Veto"]
+    & linked_eval[
+        "OOF_Probability"
+    ].ge(
+        SELECTED_KEEP_THRESHOLD
+    )
+)
+
+
+linked_eval[
+    "v31b_ResistanceGene_Rescue"
+] = (
+    resistance_gene_rescue
+)
+
+
+linked_eval[
+    "v31b_Other_Soft_Rescue"
+] = (
+    other_soft_rescue_eligible
+    & linked_eval[
+        "OOF_Probability"
+    ].ge(
+        SELECTED_RESCUE_THRESHOLD
+    )
+)
+
+
+linked_eval[
+    "v31b_Keep"
+] = (
+    linked_eval[
+        "v31b_Base_Keep"
+    ]
+    | linked_eval[
+        "v31b_ResistanceGene_Rescue"
+    ]
+    | linked_eval[
+        "v31b_Other_Soft_Rescue"
+    ]
+)
+
+
+# Hard veto safety check
+assert not (
+    linked_eval[
+        "v31b_Keep"
+    ]
+    & linked_eval[
+        "Hard_Veto"
+    ]
+).any()
+
+
+# ------------------------------------------------------------
+# Final metrics
+# ------------------------------------------------------------
+
+v31b_metrics = metric_from_prediction(
+    linked_eval,
+    linked_eval[
+        "v31b_Keep"
+    ],
+)
+
+
+development_comparison = pd.DataFrame([
+    {
+        "Model": "v3",
+        **baseline_v3,
+    },
+    {
+        "Model": "v3.1_rescue_only",
+        "TP": 269,
+        "FP": 32,
+        "FN": 55,
+        "TN": 51,
+        "PPV": 0.893688,
+        "Reviewed_Valid_Capture": 0.830247,
+        "Specificity": 0.614458,
+        "F1": 0.860800,
+        "Retained_N": 301,
+    },
+    {
+        "Model": "v3.1b_two_sided",
+        **v31b_metrics,
+    },
+])
+
+
+print(
+    "\nDevelopment comparison:"
+)
+
+display(
+    development_comparison
+)
+
+
+# ------------------------------------------------------------
+# Which old v3 records were pruned?
+# ------------------------------------------------------------
+
+pruned_v3 = linked_eval.loc[
+    linked_eval["Rule_Keep"]
+    & ~linked_eval[
+        "v31b_Keep"
+    ]
+].copy()
+
+
+rescued_v31b = linked_eval.loc[
+    ~linked_eval["Rule_Keep"]
+    & linked_eval[
+        "v31b_Keep"
+    ]
+].copy()
+
+
+print(
+    "\nv3 retained rows pruned:",
+    len(pruned_v3),
+)
+
+print(
+    "   valid:",
+    int(
+        pruned_v3[
+            "Gold_Valid"
+        ].sum()
+    ),
+)
+
+print(
+    "   invalid:",
+    int(
+        (
+            ~pruned_v3[
+                "Gold_Valid"
+            ]
+        ).sum()
+    ),
+)
+
+
+print(
+    "\nv3 rejected rows rescued:",
+    len(rescued_v31b),
+)
+
+print(
+    "   valid:",
+    int(
+        rescued_v31b[
+            "Gold_Valid"
+        ].sum()
+    ),
+)
+
+print(
+    "   invalid:",
+    int(
+        (
+            ~rescued_v31b[
+                "Gold_Valid"
+            ]
+        ).sum()
+    ),
+)
+
+
+# ------------------------------------------------------------
+# Category performance
+# ------------------------------------------------------------
+
+category_rows = []
+
+
+for category, group in linked_eval.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+
+    prediction = group[
+        "v31b_Keep"
+    ]
+
+    metrics = metric_from_prediction(
+        group,
+        prediction,
+    )
+
+    metrics[
+        "Evidence_Category"
+    ] = category
+
+    category_rows.append(
+        metrics
+    )
+
+
+category_v31b = pd.DataFrame(
+    category_rows
+).sort_values(
+    "PPV"
+)
+
+
+print(
+    "\nv3.1b performance by category:"
+)
+
+display(
+    category_v31b
+)
+
+
+# ------------------------------------------------------------
+# Development gate
+# ------------------------------------------------------------
+
+DEVELOPMENT_GATE_PASS = (
+    v31b_metrics[
+        "PPV"
+    ] >= TARGET_PPV
+    and
+    v31b_metrics[
+        "Reviewed_Valid_Capture"
+    ] >= TARGET_CAPTURE
+)
+
+
+print(
+    "\n"
+    + "=" * 72
+)
+
+print(
+    "SELECTED KEEP THRESHOLD:",
+    SELECTED_KEEP_THRESHOLD,
+)
+
+print(
+    "SELECTED RESCUE THRESHOLD:",
+    SELECTED_RESCUE_THRESHOLD,
+)
+
+print(
+    "DEVELOPMENT PPV:",
+    f"{v31b_metrics['PPV']:.4f}",
+)
+
+print(
+    "REVIEWED-VALID CAPTURE:",
+    f"{v31b_metrics['Reviewed_Valid_Capture']:.4f}",
+)
+
+print(
+    "SPECIFICITY:",
+    f"{v31b_metrics['Specificity']:.4f}",
+)
+
+print(
+    "F1:",
+    f"{v31b_metrics['F1']:.4f}",
+)
+
+print(
+    "DEVELOPMENT GATE:",
+    (
+        "PASS"
+        if DEVELOPMENT_GATE_PASS
+        else "FAIL"
+    ),
+)
+
+print(
+    "=" * 72
+)
+
+
+# ------------------------------------------------------------
+# Export
+# ------------------------------------------------------------
+
+two_sided_search.to_csv(
+    TABLE_DIR
+    / "08_Two_Sided_Threshold_Search.csv",
+    index=False,
+)
+
+development_comparison.to_csv(
+    TABLE_DIR
+    / "09_v3_v31_v31b_Development_Comparison.csv",
+    index=False,
+)
+
+category_v31b.to_csv(
+    TABLE_DIR
+    / "10_v31b_Performance_By_Category.csv",
+    index=False,
+)
+
+pruned_v3.to_csv(
+    AUDIT_DIR
+    / "08_v31b_Pruned_v3_Rows.csv",
+    index=False,
+)
+
+rescued_v31b.to_csv(
+    AUDIT_DIR
+    / "09_v31b_Rescued_Rows.csv",
+    index=False,
+)
+
+linked_eval.to_csv(
+    AUDIT_DIR
+    / "10_v31b_Final_Development_Decisions.csv",
+    index=False,
+)
+
+
+print(
+    "\nPASS: two-sided v3.1 optimization completed."
+)
+
+=== CELL 24 (code) ===
+# ============================================================
+# PHASE 5C.1 — SELECTIVE NLP / ABSTENTION POLICY
+# High-precision automatic layer + manual-review layer
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import re
+
+
+# ------------------------------------------------------------
+# 1. DEFINE CATEGORY POLICY FROM DEVELOPMENT EVIDENCE
+# ------------------------------------------------------------
+
+# Categories demonstrating strong development performance
+# and suitable for conditional automated retention.
+AUTO_ELIGIBLE_CATEGORIES = {
+    "Antibiotic_AST",
+    "Resistance_Gene",
+    "Resistance_Phenotype",
+    "Sequence_Type",
+    "Virulence",
+    "Plasmid_MGE",
+    "Geography",
+}
+
+# Borderline category:
+# retain only under stricter probability control.
+CONDITIONAL_CATEGORIES = {
+    "Collection_Date",
+}
+
+# These categories remain scientifically useful,
+# but the current NLP does not support safe autonomous acceptance.
+MANUAL_ONLY_CATEGORIES = {
+    "Host",
+    "Infection_Status",
+    "Transmission_Outbreak",
+    "Clinical_Outcome",
+    "Isolation_Source",
+}
+
+
+# ------------------------------------------------------------
+# 2. FIX Plasmid/MGE REGEX DEFECT
+#
+# Previous:
+#   Inc[A-Za-z...]+ with re.I
+#
+# This incorrectly allows "incubation".
+#
+# The refined pattern requires biologically plausible
+# incompatibility-group syntax.
+# ------------------------------------------------------------
+
+PLASMID_REPLICON_STRICT = re.compile(
+    r"""
+    \b(?:
+        Inc
+        (?:
+            A/C2 |
+            B/O |
+            F(?:IA|IB|IC|II|IIK|IIS|IIY)? |
+            HI[12]? |
+            I1 |
+            I2 |
+            L/M |
+            N |
+            P |
+            Q |
+            R |
+            U |
+            W |
+            X[1-5]? |
+            Y |
+            K |
+            H |
+            T
+        )
+        (?:\([A-Za-z0-9._\-]+\))?
+        |
+        Col
+        [A-Za-z0-9._()\-]+
+        |
+        repA
+        |
+        plasmid
+        |
+        integron
+        |
+        transposon
+        |
+        insertion\ sequence
+        |
+        mobile\ genetic\ element
+    )\b
+    """,
+    flags=re.I | re.X,
+)
+
+
+def valid_plasmid_candidate(value):
+    """
+    Returns True only when the candidate looks like
+    a genuine plasmid/MGE expression.
+    """
+
+    if pd.isna(value):
+        return False
+
+    value = str(value).strip()
+
+    if not value:
+        return False
+
+    # Explicit known false positive
+    if value.casefold() in {
+        "incubation",
+        "incubator",
+        "increase",
+        "increased",
+        "increasing",
+        "included",
+        "including",
+        "incidence",
+    }:
+        return False
+
+    return bool(
+        PLASMID_REPLICON_STRICT.search(value)
+    )
+
+
+# ------------------------------------------------------------
+# 3. DEVELOPMENT COPY
+# ------------------------------------------------------------
+
+selective_dev = linked_eval.copy()
+
+for col in [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+]:
+    selective_dev[col] = (
+        selective_dev[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+selective_dev["OOF_Probability"] = pd.to_numeric(
+    selective_dev["OOF_Probability"],
+    errors="coerce",
+)
+
+
+# ------------------------------------------------------------
+# 4. SPECIAL RESCUE:
+# Resistance_Gene
+#
+# Development evidence:
+# 26 soft-vetoed records
+# 26 valid
+# 0 invalid
+#
+# This is development-derived and must still undergo held-out
+# testing.
+# ------------------------------------------------------------
+
+selective_dev["ResistanceGene_Rescue"] = (
+    selective_dev["Evidence_Category"]
+    .eq("Resistance_Gene")
+    & selective_dev["Soft_Veto"]
+    & ~selective_dev["Hard_Veto"]
+)
+
+
+# ------------------------------------------------------------
+# 5. SELECTIVE DECISION FUNCTION
+# ------------------------------------------------------------
+
+AUTO_PROB_THRESHOLD = 0.60
+CONDITIONAL_PROB_THRESHOLD = 0.75
+
+
+def selective_policy(row):
+
+    category = row["Evidence_Category"]
+
+    # ----------------------------------------
+    # Hard veto always excludes automatic use
+    # ----------------------------------------
+    if bool(row["Hard_Veto"]):
+        return "Exclude"
+
+    # ----------------------------------------
+    # Fix invalid plasmid lexical matches
+    # ----------------------------------------
+    if category == "Plasmid_MGE":
+
+        candidate = row.get(
+            "Candidate_Value",
+            row.get(
+                "Matched_Terms",
+                ""
+            )
+        )
+
+        if not valid_plasmid_candidate(candidate):
+            return "Exclude"
+
+    # ----------------------------------------
+    # Difficult categories -> manual validation
+    # ----------------------------------------
+    if category in MANUAL_ONLY_CATEGORIES:
+        return "Manual_Review"
+
+    # ----------------------------------------
+    # Conditional category
+    # ----------------------------------------
+    if category in CONDITIONAL_CATEGORIES:
+
+        if (
+            bool(row["Rule_Keep"])
+            and row["OOF_Probability"]
+            >= CONDITIONAL_PROB_THRESHOLD
+        ):
+            return "Auto_Retain"
+
+        return "Manual_Review"
+
+    # ----------------------------------------
+    # Auto-eligible categories
+    # ----------------------------------------
+    if category in AUTO_ELIGIBLE_CATEGORIES:
+
+        # Original v3 accepted + adequate probability
+        if (
+            bool(row["Rule_Keep"])
+            and row["OOF_Probability"]
+            >= AUTO_PROB_THRESHOLD
+        ):
+            return "Auto_Retain"
+
+        # Special resistance-gene recovery
+        if bool(
+            row["ResistanceGene_Rescue"]
+        ):
+            return "Auto_Retain"
+
+        # Soft failures are not discarded;
+        # they go to expert review.
+        if bool(row["Soft_Veto"]):
+            return "Manual_Review"
+
+        return "Exclude"
+
+    # Unknown category -> conservative
+    return "Manual_Review"
+
+
+selective_dev[
+    "Selective_Decision"
+] = selective_dev.apply(
+    selective_policy,
+    axis=1,
+)
+
+
+# ------------------------------------------------------------
+# 6. SUMMARY
+# ------------------------------------------------------------
+
+print("Selective decisions:")
+
+display(
+    selective_dev[
+        "Selective_Decision"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Decision"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+
+# ------------------------------------------------------------
+# 7. AUTOMATED LAYER PERFORMANCE
+# ------------------------------------------------------------
+
+auto = selective_dev.loc[
+    selective_dev[
+        "Selective_Decision"
+    ].eq("Auto_Retain")
+].copy()
+
+manual = selective_dev.loc[
+    selective_dev[
+        "Selective_Decision"
+    ].eq("Manual_Review")
+].copy()
+
+excluded = selective_dev.loc[
+    selective_dev[
+        "Selective_Decision"
+    ].eq("Exclude")
+].copy()
+
+
+auto_tp = int(
+    auto[
+        "Gold_Valid"
+    ].sum()
+)
+
+auto_fp = int(
+    (
+        ~auto[
+            "Gold_Valid"
+        ]
+    ).sum()
+)
+
+AUTO_PPV = (
+    auto_tp
+    / (
+        auto_tp
+        + auto_fp
+    )
+    if (
+        auto_tp
+        + auto_fp
+    ) > 0
+    else np.nan
+)
+
+
+total_valid = int(
+    selective_dev[
+        "Gold_Valid"
+    ].sum()
+)
+
+auto_valid_capture = (
+    auto_tp
+    / total_valid
+    if total_valid
+    else np.nan
+)
+
+
+manual_valid = int(
+    manual[
+        "Gold_Valid"
+    ].sum()
+)
+
+excluded_valid = int(
+    excluded[
+        "Gold_Valid"
+    ].sum()
+)
+
+
+print("\n" + "=" * 72)
+
+print(
+    "AUTO-RETAINED RECORDS:",
+    f"{len(auto):,}",
+)
+
+print(
+    "AUTO PPV:",
+    f"{AUTO_PPV:.4f}",
+)
+
+print(
+    "VALID EVIDENCE AUTO-CAPTURED:",
+    f"{auto_valid_capture:.4f}",
+)
+
+print(
+    "MANUAL-REVIEW RECORDS:",
+    f"{len(manual):,}",
+)
+
+print(
+    "VALID EVIDENCE ROUTED TO MANUAL REVIEW:",
+    f"{manual_valid:,}",
+)
+
+print(
+    "EXCLUDED RECORDS:",
+    f"{len(excluded):,}",
+)
+
+print(
+    "VALID EVIDENCE LOST BY HARD EXCLUSION:",
+    f"{excluded_valid:,}",
+)
+
+print("=" * 72)
+
+
+# ------------------------------------------------------------
+# 8. CATEGORY-LEVEL POLICY PERFORMANCE
+# ------------------------------------------------------------
+
+category_policy_rows = []
+
+for category, group in selective_dev.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+
+    auto_g = group.loc[
+        group[
+            "Selective_Decision"
+        ].eq("Auto_Retain")
+    ]
+
+    manual_g = group.loc[
+        group[
+            "Selective_Decision"
+        ].eq("Manual_Review")
+    ]
+
+    excluded_g = group.loc[
+        group[
+            "Selective_Decision"
+        ].eq("Exclude")
+    ]
+
+    auto_ppv = (
+        auto_g[
+            "Gold_Valid"
+        ].mean()
+        if len(auto_g)
+        else np.nan
+    )
+
+    valid_total = int(
+        group[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    valid_auto = int(
+        auto_g[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    valid_manual = int(
+        manual_g[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    category_policy_rows.append({
+        "Evidence_Category": category,
+
+        "Reviewed_N":
+            len(group),
+
+        "Gold_Valid_N":
+            valid_total,
+
+        "Auto_Retained_N":
+            len(auto_g),
+
+        "Auto_PPV":
+            auto_ppv,
+
+        "Valid_Auto_N":
+            valid_auto,
+
+        "Valid_Auto_Capture":
+            (
+                valid_auto
+                / valid_total
+                if valid_total
+                else np.nan
+            ),
+
+        "Manual_Review_N":
+            len(manual_g),
+
+        "Valid_In_Manual_N":
+            valid_manual,
+
+        "Excluded_N":
+            len(excluded_g),
+
+        "Valid_Excluded_N":
+            int(
+                excluded_g[
+                    "Gold_Valid"
+                ].sum()
+            ),
+    })
+
+
+category_policy = pd.DataFrame(
+    category_policy_rows
+).sort_values(
+    "Auto_PPV",
+    ascending=False,
+    na_position="last",
+)
+
+
+print(
+    "\nSelective policy by category:"
+)
+
+display(category_policy)
+
+
+# ------------------------------------------------------------
+# 9. COMBINED RESOLUTION CONCEPT
+#
+# Auto-retained correct records +
+# manually reviewed records are ultimately recoverable.
+#
+# Therefore the crucial metric is NOT "automatic recall".
+# It is:
+#
+#   precision of automation
+#   + workload sent to review
+#   + valid evidence permanently excluded
+# ------------------------------------------------------------
+
+permanent_valid_loss_rate = (
+    excluded_valid
+    / total_valid
+    if total_valid
+    else np.nan
+)
+
+
+selective_summary = pd.DataFrame([
+    {
+        "Metric":
+            "Auto_Retain_PPV",
+        "Value":
+            AUTO_PPV,
+    },
+
+    {
+        "Metric":
+            "Automatic_valid_capture",
+        "Value":
+            auto_valid_capture,
+    },
+
+    {
+        "Metric":
+            "Manual_review_fraction",
+        "Value":
+            len(manual)
+            / len(selective_dev),
+    },
+
+    {
+        "Metric":
+            "Permanent_valid_loss_fraction",
+        "Value":
+            permanent_valid_loss_rate,
+    },
+
+    {
+        "Metric":
+            "Auto_retained_records",
+        "Value":
+            len(auto),
+    },
+
+    {
+        "Metric":
+            "Manual_review_records",
+        "Value":
+            len(manual),
+    },
+
+    {
+        "Metric":
+            "Excluded_records",
+        "Value":
+            len(excluded),
+    },
+])
+
+
+display(selective_summary)
+
+
+# ------------------------------------------------------------
+# 10. EXPORT
+# ------------------------------------------------------------
+
+selective_dev.to_csv(
+    AUDIT_DIR
+    / "11_Selective_NLP_Development_Decisions.csv",
+    index=False,
+)
+
+category_policy.to_csv(
+    TABLE_DIR
+    / "11_Selective_NLP_Category_Performance.csv",
+    index=False,
+)
+
+selective_summary.to_csv(
+    TABLE_DIR
+    / "12_Selective_NLP_Summary.csv",
+    index=False,
+)
+
+
+print(
+    "\nPASS: selective NLP/abstention policy evaluated."
+)
+
+=== CELL 25 (code) ===
+# ============================================================
+# PHASE 5C.1 — PRECISION-FIRST SELECTIVE NLP POLICY
+# v3.1c
+#
+# Goals:
+#   1. Auto-retain only a high-precision subset
+#   2. Route everything uncertain to Manual_Review
+#   3. Avoid permanent loss of valid evidence
+#   4. Target development Auto PPV >= 0.95
+#   5. Bootstrap stability before full-corpus application
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+TARGET_AUTO_PPV = 0.95
+
+AUTO_THRESHOLD_GRID = np.round(
+    np.arange(
+        0.50,
+        0.951,
+        0.01,
+    ),
+    2,
+)
+
+BOOTSTRAP_ITERATIONS = 2000
+BOOTSTRAP_SEED = 20260810
+
+
+# ------------------------------------------------------------
+# AUTO-ELIGIBLE CATEGORIES
+#
+# Context-sensitive categories remain manual-only.
+# Resistance_Phenotype is INCLUDED in threshold optimization,
+# but will only be auto-retained if its probability passes.
+# ------------------------------------------------------------
+
+AUTO_ELIGIBLE_CATEGORIES_V31C = {
+    "Antibiotic_AST",
+    "Resistance_Gene",
+    "Resistance_Phenotype",
+    "Sequence_Type",
+    "Virulence",
+    "Plasmid_MGE",
+    "Geography",
+    "Collection_Date",
+}
+
+MANUAL_ONLY_CATEGORIES_V31C = {
+    "Host",
+    "Infection_Status",
+    "Transmission_Outbreak",
+    "Clinical_Outcome",
+    "Isolation_Source",
+}
+
+
+# ------------------------------------------------------------
+# COPY DEVELOPMENT DATA
+# ------------------------------------------------------------
+
+precision_dev = linked_eval.copy()
+
+for col in [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+]:
+    precision_dev[col] = (
+        precision_dev[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+precision_dev["OOF_Probability"] = pd.to_numeric(
+    precision_dev["OOF_Probability"],
+    errors="coerce",
+)
+
+if precision_dev["OOF_Probability"].isna().any():
+    raise ValueError(
+        "Missing OOF probabilities detected."
+    )
+
+
+# ============================================================
+# FIX PLASMID/MGE FALSE POSITIVE:
+# Inc... must not match words such as incubation
+# ============================================================
+
+import re
+
+PLASMID_REPLICON_STRICT = re.compile(
+    r"""
+    \b(?:
+        Inc(?:
+            A/C2|
+            B/O|
+            F(?:IA|IB|IC|II|IIK|IIS|IIY)?|
+            HI[12]?|
+            I1|
+            I2|
+            L/M|
+            N|
+            P|
+            Q|
+            R|
+            U|
+            W|
+            X[1-5]?|
+            Y|
+            K|
+            H|
+            T
+        )
+        (?:\([A-Za-z0-9._\-]+\))?
+        |
+        Col[A-Za-z0-9._()\-]+
+        |
+        repA
+        |
+        plasmid
+        |
+        integron
+        |
+        transposon
+        |
+        insertion\ sequence
+        |
+        mobile\ genetic\ element
+    )\b
+    """,
+    flags=re.I | re.X,
+)
+
+
+INVALID_PLAUSIBLE_INC_WORDS = {
+    "incubation",
+    "incubator",
+    "increase",
+    "increased",
+    "increasing",
+    "incidence",
+    "included",
+    "including",
+}
+
+
+def strict_plasmid_valid(value):
+
+    if pd.isna(value):
+        return False
+
+    text = str(value).strip()
+
+    if not text:
+        return False
+
+    if text.casefold() in INVALID_PLAUSIBLE_INC_WORDS:
+        return False
+
+    return bool(
+        PLASMID_REPLICON_STRICT.search(text)
+    )
+
+
+precision_dev["Plasmid_Lexically_Valid"] = True
+
+plasmid_mask = (
+    precision_dev["Evidence_Category"]
+    .eq("Plasmid_MGE")
+)
+
+precision_dev.loc[
+    plasmid_mask,
+    "Plasmid_Lexically_Valid",
+] = (
+    precision_dev.loc[
+        plasmid_mask,
+        "Candidate_Value",
+    ]
+    .map(strict_plasmid_valid)
+)
+
+
+print(
+    "Invalid Plasmid/MGE lexical candidates:",
+    int(
+        (
+            plasmid_mask
+            & ~precision_dev[
+                "Plasmid_Lexically_Valid"
+            ]
+        ).sum()
+    ),
+)
+
+
+# ============================================================
+# SPECIAL RESISTANCE-GENE RECOVERY
+#
+# Development:
+# 26 soft-vetoed Resistance_Gene records
+# 26/26 valid.
+#
+# This is DEVELOPMENT evidence only.
+# The rule still requires held-out confirmation.
+# ============================================================
+
+precision_dev["ResistanceGene_Recovery"] = (
+    precision_dev[
+        "Evidence_Category"
+    ].eq("Resistance_Gene")
+    & precision_dev["Soft_Veto"]
+    & ~precision_dev["Hard_Veto"]
+)
+
+
+# ============================================================
+# DEFINE AUTO-CANDIDATE POOL
+#
+# Candidate can become automatic only if:
+#
+# - category is auto-eligible
+# - no hard veto
+# - valid plasmid syntax if Plasmid_MGE
+# - either v3 kept it OR it is the validated
+#   Resistance_Gene recovery case
+#
+# Everything else goes to manual review.
+# ============================================================
+
+precision_dev["Auto_Candidate"] = (
+    precision_dev[
+        "Evidence_Category"
+    ].isin(
+        AUTO_ELIGIBLE_CATEGORIES_V31C
+    )
+    & ~precision_dev["Hard_Veto"]
+    & precision_dev[
+        "Plasmid_Lexically_Valid"
+    ]
+    & (
+        precision_dev["Rule_Keep"]
+        | precision_dev[
+            "ResistanceGene_Recovery"
+        ]
+    )
+)
+
+
+print(
+    "\nPotential auto-candidates:",
+    int(
+        precision_dev[
+            "Auto_Candidate"
+        ].sum()
+    ),
+)
+
+
+# ============================================================
+# THRESHOLD SEARCH
+#
+# Anything below threshold is MANUAL REVIEW,
+# not excluded.
+# ============================================================
+
+threshold_rows = []
+
+
+for threshold in AUTO_THRESHOLD_GRID:
+
+    auto_mask = (
+        precision_dev[
+            "Auto_Candidate"
+        ]
+        & precision_dev[
+            "OOF_Probability"
+        ].ge(
+            threshold
+        )
+    )
+
+    auto_df = precision_dev.loc[
+        auto_mask
+    ]
+
+    auto_n = len(auto_df)
+
+    auto_valid = int(
+        auto_df[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    auto_invalid = (
+        auto_n
+        - auto_valid
+    )
+
+    ppv = (
+        auto_valid / auto_n
+        if auto_n > 0
+        else np.nan
+    )
+
+    total_valid = int(
+        precision_dev[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    valid_capture = (
+        auto_valid / total_valid
+        if total_valid
+        else np.nan
+    )
+
+    manual_n = (
+        len(precision_dev)
+        - auto_n
+    )
+
+    threshold_rows.append({
+        "Auto_Threshold": threshold,
+        "Auto_N": auto_n,
+        "Auto_Valid_N": auto_valid,
+        "Auto_Invalid_N": auto_invalid,
+        "Auto_PPV": ppv,
+        "Automatic_Valid_Capture": valid_capture,
+        "Manual_N": manual_n,
+        "Manual_Fraction": (
+            manual_n
+            / len(precision_dev)
+        ),
+    })
+
+
+auto_threshold_results = pd.DataFrame(
+    threshold_rows
+)
+
+
+# ============================================================
+# SELECT THRESHOLD
+#
+# Among thresholds with PPV >= 0.95:
+# maximize automatic valid capture.
+# ============================================================
+
+eligible_thresholds = (
+    auto_threshold_results.loc[
+        auto_threshold_results[
+            "Auto_PPV"
+        ].ge(
+            TARGET_AUTO_PPV
+        )
+    ]
+    .copy()
+)
+
+
+if eligible_thresholds.empty:
+
+    print(
+        "\nWARNING: No threshold reached "
+        f"Auto PPV >= {TARGET_AUTO_PPV:.2f}."
+    )
+
+    selected_auto_policy = (
+        auto_threshold_results
+        .sort_values(
+            [
+                "Auto_PPV",
+                "Automatic_Valid_Capture",
+                "Auto_N",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+            ],
+        )
+        .iloc[0]
+    )
+
+    AUTO_GATE_STATUS = (
+        "NO_THRESHOLD_REACHED_TARGET"
+    )
+
+else:
+
+    selected_auto_policy = (
+        eligible_thresholds
+        .sort_values(
+            [
+                "Automatic_Valid_Capture",
+                "Auto_PPV",
+                "Auto_N",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+            ],
+        )
+        .iloc[0]
+    )
+
+    AUTO_GATE_STATUS = (
+        "TARGET_REACHED"
+    )
+
+
+SELECTED_AUTO_THRESHOLD = float(
+    selected_auto_policy[
+        "Auto_Threshold"
+    ]
+)
+
+
+print(
+    "\nSelected automatic-retention threshold:",
+    SELECTED_AUTO_THRESHOLD,
+)
+
+print(
+    "Policy status:",
+    AUTO_GATE_STATUS,
+)
+
+display(
+    pd.DataFrame(
+        [selected_auto_policy]
+    )
+)
+
+
+# ============================================================
+# APPLY FINAL DEVELOPMENT POLICY
+# ============================================================
+
+precision_dev[
+    "v31c_Auto_Retain"
+] = (
+    precision_dev[
+        "Auto_Candidate"
+    ]
+    & precision_dev[
+        "OOF_Probability"
+    ].ge(
+        SELECTED_AUTO_THRESHOLD
+    )
+)
+
+
+# IMPORTANT:
+# all non-auto records go to Manual_Review.
+#
+# We intentionally eliminate permanent exclusion at this stage.
+precision_dev[
+    "v31c_Decision"
+] = np.where(
+    precision_dev[
+        "v31c_Auto_Retain"
+    ],
+    "Auto_Retain",
+    "Manual_Review",
+)
+
+
+# ============================================================
+# FINAL DEVELOPMENT METRICS
+# ============================================================
+
+auto_dev = precision_dev.loc[
+    precision_dev[
+        "v31c_Auto_Retain"
+    ]
+].copy()
+
+manual_dev = precision_dev.loc[
+    ~precision_dev[
+        "v31c_Auto_Retain"
+    ]
+].copy()
+
+
+AUTO_VALID_N = int(
+    auto_dev[
+        "Gold_Valid"
+    ].sum()
+)
+
+AUTO_INVALID_N = (
+    len(auto_dev)
+    - AUTO_VALID_N
+)
+
+FINAL_AUTO_PPV = (
+    AUTO_VALID_N
+    / len(auto_dev)
+    if len(auto_dev)
+    else np.nan
+)
+
+
+TOTAL_VALID_N = int(
+    precision_dev[
+        "Gold_Valid"
+    ].sum()
+)
+
+FINAL_AUTO_CAPTURE = (
+    AUTO_VALID_N
+    / TOTAL_VALID_N
+    if TOTAL_VALID_N
+    else np.nan
+)
+
+
+MANUAL_VALID_N = int(
+    manual_dev[
+        "Gold_Valid"
+    ].sum()
+)
+
+MANUAL_INVALID_N = (
+    len(manual_dev)
+    - MANUAL_VALID_N
+)
+
+
+print(
+    "\n"
+    + "=" * 76
+)
+
+print(
+    "FINAL DEVELOPMENT SELECTIVE POLICY"
+)
+
+print(
+    "=" * 76
+)
+
+print(
+    "Selected automatic threshold:",
+    SELECTED_AUTO_THRESHOLD,
+)
+
+print(
+    "Auto-retained records:",
+    f"{len(auto_dev):,}",
+)
+
+print(
+    "Auto-valid records:",
+    f"{AUTO_VALID_N:,}",
+)
+
+print(
+    "Auto-invalid records:",
+    f"{AUTO_INVALID_N:,}",
+)
+
+print(
+    "AUTO PPV:",
+    f"{FINAL_AUTO_PPV:.4f}",
+)
+
+print(
+    "Automatic valid capture:",
+    f"{FINAL_AUTO_CAPTURE:.4f}",
+)
+
+print(
+    "Manual-review records:",
+    f"{len(manual_dev):,}",
+)
+
+print(
+    "Valid evidence routed to manual review:",
+    f"{MANUAL_VALID_N:,}",
+)
+
+print(
+    "Invalid evidence routed to manual review:",
+    f"{MANUAL_INVALID_N:,}",
+)
+
+print(
+    "Permanent valid loss:",
+    "0"
+)
+
+print(
+    "=" * 76
+)
+
+
+# ============================================================
+# CATEGORY PERFORMANCE
+# ============================================================
+
+category_rows = []
+
+
+for category, group in precision_dev.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+
+    auto_g = group.loc[
+        group[
+            "v31c_Auto_Retain"
+        ]
+    ]
+
+    manual_g = group.loc[
+        ~group[
+            "v31c_Auto_Retain"
+        ]
+    ]
+
+    valid_total = int(
+        group[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    valid_auto = int(
+        auto_g[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    category_rows.append({
+        "Evidence_Category": category,
+
+        "Reviewed_N":
+            len(group),
+
+        "Gold_Valid_N":
+            valid_total,
+
+        "Auto_Retained_N":
+            len(auto_g),
+
+        "Auto_Valid_N":
+            valid_auto,
+
+        "Auto_Invalid_N":
+            len(auto_g)
+            - valid_auto,
+
+        "Auto_PPV":
+            (
+                valid_auto
+                / len(auto_g)
+                if len(auto_g)
+                else np.nan
+            ),
+
+        "Automatic_Valid_Capture":
+            (
+                valid_auto
+                / valid_total
+                if valid_total
+                else np.nan
+            ),
+
+        "Manual_Review_N":
+            len(manual_g),
+
+        "Valid_In_Manual_N":
+            int(
+                manual_g[
+                    "Gold_Valid"
+                ].sum()
+            ),
+    })
+
+
+category_v31c = pd.DataFrame(
+    category_rows
+).sort_values(
+    "Auto_PPV",
+    ascending=False,
+    na_position="last",
+)
+
+
+print(
+    "\nCategory-level selective performance:"
+)
+
+display(
+    category_v31c
+)
+
+
+# ============================================================
+# EXPORT THRESHOLD SEARCH + DEVELOPMENT DECISIONS
+# ============================================================
+
+auto_threshold_results.to_csv(
+    TABLE_DIR
+    / "13_v31c_Auto_Threshold_Search.csv",
+    index=False,
+)
+
+category_v31c.to_csv(
+    TABLE_DIR
+    / "14_v31c_Category_Performance.csv",
+    index=False,
+)
+
+precision_dev.to_csv(
+    AUDIT_DIR
+    / "12_v31c_Development_Decisions.csv",
+    index=False,
+)
+
+print(
+    "\nPASS: precision-first selective policy established."
+)
+
+=== CELL 26 (code) ===
+# ============================================================
+# PHASE 5C.1 — GROUPED BOOTSTRAP STABILITY
+# Final selective auto-retention layer
+# ============================================================
+
+from numpy.random import default_rng
+
+rng = default_rng(
+    BOOTSTRAP_SEED
+)
+
+boot_df = precision_dev.copy()
+
+
+# ------------------------------------------------------------
+# Group by PMID to preserve within-paper correlation
+# ------------------------------------------------------------
+
+boot_df[
+    "_Bootstrap_Group"
+] = (
+    boot_df[
+        "PMID"
+    ]
+    .fillna(
+        boot_df[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+
+unique_groups = (
+    boot_df[
+        "_Bootstrap_Group"
+    ]
+    .unique()
+)
+
+
+bootstrap_rows = []
+
+
+for iteration in range(
+    BOOTSTRAP_ITERATIONS
+):
+
+    sampled_groups = rng.choice(
+        unique_groups,
+        size=len(unique_groups),
+        replace=True,
+    )
+
+    sampled_parts = []
+
+    for draw_number, group_id in enumerate(
+        sampled_groups
+    ):
+
+        part = boot_df.loc[
+            boot_df[
+                "_Bootstrap_Group"
+            ].eq(
+                group_id
+            )
+        ].copy()
+
+        part[
+            "_Bootstrap_Draw"
+        ] = draw_number
+
+        sampled_parts.append(
+            part
+        )
+
+
+    sample = pd.concat(
+        sampled_parts,
+        ignore_index=True,
+    )
+
+
+    auto_sample = sample.loc[
+        sample[
+            "v31c_Auto_Retain"
+        ]
+    ]
+
+
+    if len(auto_sample) == 0:
+        continue
+
+
+    valid_auto = int(
+        auto_sample[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    ppv = (
+        valid_auto
+        / len(auto_sample)
+    )
+
+
+    valid_total = int(
+        sample[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    capture = (
+        valid_auto
+        / valid_total
+        if valid_total
+        else np.nan
+    )
+
+
+    bootstrap_rows.append({
+        "Iteration":
+            iteration,
+
+        "Auto_PPV":
+            ppv,
+
+        "Automatic_Valid_Capture":
+            capture,
+
+        "Auto_N":
+            len(auto_sample),
+
+        "Manual_N":
+            len(sample)
+            - len(auto_sample),
+    })
+
+
+bootstrap_v31c = pd.DataFrame(
+    bootstrap_rows
+)
+
+
+# ------------------------------------------------------------
+# 95% percentile intervals
+# ------------------------------------------------------------
+
+bootstrap_summary_v31c = pd.DataFrame([
+    {
+        "Metric":
+            "Auto_PPV",
+
+        "Point_Estimate":
+            FINAL_AUTO_PPV,
+
+        "Bootstrap_CI_Low":
+            bootstrap_v31c[
+                "Auto_PPV"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_v31c[
+                "Auto_PPV"
+            ].quantile(
+                0.975
+            ),
+    },
+
+    {
+        "Metric":
+            "Automatic_Valid_Capture",
+
+        "Point_Estimate":
+            FINAL_AUTO_CAPTURE,
+
+        "Bootstrap_CI_Low":
+            bootstrap_v31c[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_v31c[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.975
+            ),
+    },
+])
+
+
+display(
+    bootstrap_summary_v31c
+)
+
+
+bootstrap_summary_v31c.to_csv(
+    TABLE_DIR
+    / "15_v31c_Bootstrap_Stability.csv",
+    index=False,
+)
+
+bootstrap_v31c.to_csv(
+    AUDIT_DIR
+    / "13_v31c_Bootstrap_Iterations.csv",
+    index=False,
+)
+
+
+print(
+    "PASS: grouped bootstrap stability completed."
+)
+
+=== CELL 27 (code) ===
+# ============================================================
+# PHASE 5C.1 — CATEGORY-SPECIFIC HIGH-PRECISION SELECTIVE POLICY
+# v3.1d
+#
+# Purpose:
+#   - avoid the unusable global threshold of 0.91
+#   - calibrate auto-retention separately by evidence category
+#   - require high PPV within each automated category
+#   - send uncertain categories/records to manual review
+#   - permanently exclude nothing at this stage
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+CATEGORY_TARGET_PPV = 0.95
+
+# Minimum category size before independently optimizing
+# an automatic threshold.
+MIN_CATEGORY_N = 20
+
+# We want an auto-rule to cover a meaningful number
+# of reviewed examples.
+MIN_AUTO_N = 5
+
+CATEGORY_THRESHOLD_GRID = np.round(
+    np.arange(
+        0.40,
+        0.951,
+        0.01,
+    ),
+    2,
+)
+
+
+# ------------------------------------------------------------
+# CATEGORY POLICY
+# ------------------------------------------------------------
+
+# These were clearly too context dependent and should remain
+# human-review categories in the current NLP architecture.
+MANUAL_ONLY_CATEGORIES_V31D = {
+    "Host",
+    "Infection_Status",
+    "Transmission_Outbreak",
+    "Clinical_Outcome",
+    "Isolation_Source",
+}
+
+# These can be evaluated for selective automation.
+AUTO_TEST_CATEGORIES_V31D = {
+    "Antibiotic_AST",
+    "Collection_Date",
+    "Geography",
+    "Plasmid_MGE",
+    "Resistance_Gene",
+    "Resistance_Phenotype",
+    "Sequence_Type",
+    "Virulence",
+}
+
+
+# ------------------------------------------------------------
+# DEVELOPMENT COPY
+# ------------------------------------------------------------
+
+v31d = linked_eval.copy()
+
+for col in [
+    "Gold_Valid",
+    "Gold_FP",
+    "Rule_Keep",
+    "Hard_Veto",
+    "Soft_Veto",
+]:
+    v31d[col] = (
+        v31d[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+v31d["OOF_Probability"] = pd.to_numeric(
+    v31d["OOF_Probability"],
+    errors="coerce",
+)
+
+if v31d["OOF_Probability"].isna().any():
+    raise ValueError(
+        "Missing OOF probabilities detected."
+    )
+
+
+# ------------------------------------------------------------
+# STRICT PLASMID FILTER
+# Uses function created in previous cell:
+# strict_plasmid_valid()
+# ------------------------------------------------------------
+
+v31d["Plasmid_Lexically_Valid"] = True
+
+plasmid_mask = (
+    v31d["Evidence_Category"]
+    .eq("Plasmid_MGE")
+)
+
+v31d.loc[
+    plasmid_mask,
+    "Plasmid_Lexically_Valid",
+] = (
+    v31d.loc[
+        plasmid_mask,
+        "Candidate_Value",
+    ]
+    .map(strict_plasmid_valid)
+)
+
+
+# ------------------------------------------------------------
+# RESISTANCE-GENE RECOVERY
+#
+# Development evidence showed:
+#   26 soft-vetoed rows
+#   26 valid
+#   0 invalid
+#
+# Still subject to held-out confirmation.
+# ------------------------------------------------------------
+
+v31d["ResistanceGene_Recovery"] = (
+    v31d[
+        "Evidence_Category"
+    ].eq("Resistance_Gene")
+    & v31d["Soft_Veto"]
+    & ~v31d["Hard_Veto"]
+)
+
+
+# ------------------------------------------------------------
+# CATEGORY AUTO-CANDIDATE POOL
+# ------------------------------------------------------------
+
+v31d["Base_Auto_Candidate"] = (
+    v31d[
+        "Evidence_Category"
+    ].isin(
+        AUTO_TEST_CATEGORIES_V31D
+    )
+    & ~v31d["Hard_Veto"]
+    & v31d[
+        "Plasmid_Lexically_Valid"
+    ]
+    & (
+        v31d["Rule_Keep"]
+        | v31d[
+            "ResistanceGene_Recovery"
+        ]
+    )
+)
+
+
+# ------------------------------------------------------------
+# THRESHOLD OPTIMIZATION PER CATEGORY
+# ------------------------------------------------------------
+
+category_search_rows = []
+category_policy_rows = []
+
+
+for category in sorted(
+    AUTO_TEST_CATEGORIES_V31D
+):
+
+    group = v31d.loc[
+        v31d[
+            "Evidence_Category"
+        ].eq(category)
+    ].copy()
+
+    if group.empty:
+        continue
+
+    candidate_pool = group.loc[
+        group[
+            "Base_Auto_Candidate"
+        ]
+    ].copy()
+
+    # --------------------------------------------------------
+    # Too little evidence -> manual only
+    # --------------------------------------------------------
+
+    if (
+        len(group) < MIN_CATEGORY_N
+        or len(candidate_pool) < MIN_AUTO_N
+    ):
+
+        category_policy_rows.append({
+            "Evidence_Category":
+                category,
+
+            "Reviewed_N":
+                len(group),
+
+            "Candidate_Pool_N":
+                len(candidate_pool),
+
+            "Selected_Threshold":
+                np.nan,
+
+            "Development_Auto_N":
+                0,
+
+            "Development_Auto_PPV":
+                np.nan,
+
+            "Development_Valid_Capture":
+                0.0,
+
+            "Automation_Status":
+                "Manual_Only_Insufficient_Development_Support",
+        })
+
+        continue
+
+
+    threshold_results = []
+
+
+    for threshold in CATEGORY_THRESHOLD_GRID:
+
+        auto_mask = (
+            group[
+                "Base_Auto_Candidate"
+            ]
+            & group[
+                "OOF_Probability"
+            ].ge(
+                threshold
+            )
+        )
+
+        auto_group = group.loc[
+            auto_mask
+        ]
+
+        auto_n = len(
+            auto_group
+        )
+
+        if auto_n == 0:
+            continue
+
+        valid_n = int(
+            auto_group[
+                "Gold_Valid"
+            ].sum()
+        )
+
+        invalid_n = (
+            auto_n
+            - valid_n
+        )
+
+        ppv = (
+            valid_n
+            / auto_n
+        )
+
+        total_valid = int(
+            group[
+                "Gold_Valid"
+            ].sum()
+        )
+
+        capture = (
+            valid_n
+            / total_valid
+            if total_valid
+            else np.nan
+        )
+
+        result = {
+            "Evidence_Category":
+                category,
+
+            "Threshold":
+                threshold,
+
+            "Auto_N":
+                auto_n,
+
+            "Auto_Valid_N":
+                valid_n,
+
+            "Auto_Invalid_N":
+                invalid_n,
+
+            "Auto_PPV":
+                ppv,
+
+            "Category_Valid_Capture":
+                capture,
+        }
+
+        threshold_results.append(
+            result
+        )
+
+        category_search_rows.append(
+            result
+        )
+
+
+    threshold_results = pd.DataFrame(
+        threshold_results
+    )
+
+
+    if threshold_results.empty:
+
+        category_policy_rows.append({
+            "Evidence_Category":
+                category,
+
+            "Reviewed_N":
+                len(group),
+
+            "Candidate_Pool_N":
+                len(candidate_pool),
+
+            "Selected_Threshold":
+                np.nan,
+
+            "Development_Auto_N":
+                0,
+
+            "Development_Auto_PPV":
+                np.nan,
+
+            "Development_Valid_Capture":
+                0.0,
+
+            "Automation_Status":
+                "Manual_Only_No_Auto_Candidates",
+        })
+
+        continue
+
+
+    # --------------------------------------------------------
+    # Require PPV target AND at least MIN_AUTO_N auto records
+    # --------------------------------------------------------
+
+    eligible = threshold_results.loc[
+        threshold_results[
+            "Auto_PPV"
+        ].ge(
+            CATEGORY_TARGET_PPV
+        )
+        & threshold_results[
+            "Auto_N"
+        ].ge(
+            MIN_AUTO_N
+        )
+    ].copy()
+
+
+    if eligible.empty:
+
+        category_policy_rows.append({
+            "Evidence_Category":
+                category,
+
+            "Reviewed_N":
+                len(group),
+
+            "Candidate_Pool_N":
+                len(candidate_pool),
+
+            "Selected_Threshold":
+                np.nan,
+
+            "Development_Auto_N":
+                0,
+
+            "Development_Auto_PPV":
+                np.nan,
+
+            "Development_Valid_Capture":
+                0.0,
+
+            "Automation_Status":
+                "Manual_Only_PPV_Target_Not_Met",
+        })
+
+        continue
+
+
+    # --------------------------------------------------------
+    # Among reliable thresholds, maximize category capture.
+    # --------------------------------------------------------
+
+    chosen = (
+        eligible
+        .sort_values(
+            [
+                "Category_Valid_Capture",
+                "Auto_PPV",
+                "Auto_N",
+                "Threshold",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+                True,
+            ],
+        )
+        .iloc[0]
+    )
+
+
+    category_policy_rows.append({
+        "Evidence_Category":
+            category,
+
+        "Reviewed_N":
+            len(group),
+
+        "Candidate_Pool_N":
+            len(candidate_pool),
+
+        "Selected_Threshold":
+            float(
+                chosen[
+                    "Threshold"
+                ]
+            ),
+
+        "Development_Auto_N":
+            int(
+                chosen[
+                    "Auto_N"
+                ]
+            ),
+
+        "Development_Auto_PPV":
+            float(
+                chosen[
+                    "Auto_PPV"
+                ]
+            ),
+
+        "Development_Valid_Capture":
+            float(
+                chosen[
+                    "Category_Valid_Capture"
+                ]
+            ),
+
+        "Automation_Status":
+            "Auto_Eligible",
+    })
+
+
+category_threshold_scan = pd.DataFrame(
+    category_search_rows
+)
+
+category_policy_v31d = pd.DataFrame(
+    category_policy_rows
+).sort_values(
+    "Evidence_Category"
+)
+
+
+print(
+    "Category-specific automation policy:"
+)
+
+display(
+    category_policy_v31d
+)
+
+
+# ------------------------------------------------------------
+# THRESHOLD MAP
+# ------------------------------------------------------------
+
+threshold_map_v31d = (
+    category_policy_v31d.loc[
+        category_policy_v31d[
+            "Automation_Status"
+        ].eq(
+            "Auto_Eligible"
+        )
+    ]
+    .set_index(
+        "Evidence_Category"
+    )[
+        "Selected_Threshold"
+    ]
+    .to_dict()
+)
+
+
+print(
+    "\nAuto-eligible categories:"
+)
+
+for category, threshold in threshold_map_v31d.items():
+    print(
+        f"  {category}: "
+        f"threshold >= {threshold:.2f}"
+    )
+
+
+# ------------------------------------------------------------
+# APPLY CATEGORY-SPECIFIC SELECTIVE POLICY
+# ------------------------------------------------------------
+
+def decide_v31d(row):
+
+    category = row[
+        "Evidence_Category"
+    ]
+
+    # Context-sensitive category
+    if category in MANUAL_ONLY_CATEGORIES_V31D:
+        return "Manual_Review"
+
+    # Category failed development automation criteria
+    if category not in threshold_map_v31d:
+        return "Manual_Review"
+
+    # Hard veto is never automatically accepted
+    if bool(
+        row[
+            "Hard_Veto"
+        ]
+    ):
+        return "Manual_Review"
+
+    # Plasmid lexical safety
+    if (
+        category == "Plasmid_MGE"
+        and not bool(
+            row[
+                "Plasmid_Lexically_Valid"
+            ]
+        )
+    ):
+        return "Manual_Review"
+
+    # Must be in the candidate pool
+    if not bool(
+        row[
+            "Base_Auto_Candidate"
+        ]
+    ):
+        return "Manual_Review"
+
+    threshold = (
+        threshold_map_v31d[
+            category
+        ]
+    )
+
+    if (
+        float(
+            row[
+                "OOF_Probability"
+            ]
+        )
+        >= threshold
+    ):
+        return "Auto_Retain"
+
+    return "Manual_Review"
+
+
+v31d[
+    "v31d_Decision"
+] = v31d.apply(
+    decide_v31d,
+    axis=1,
+)
+
+
+# ------------------------------------------------------------
+# OVERALL PERFORMANCE
+# ------------------------------------------------------------
+
+auto_v31d = v31d.loc[
+    v31d[
+        "v31d_Decision"
+    ].eq(
+        "Auto_Retain"
+    )
+].copy()
+
+manual_v31d = v31d.loc[
+    v31d[
+        "v31d_Decision"
+    ].eq(
+        "Manual_Review"
+    )
+].copy()
+
+
+auto_valid = int(
+    auto_v31d[
+        "Gold_Valid"
+    ].sum()
+)
+
+auto_invalid = (
+    len(
+        auto_v31d
+    )
+    - auto_valid
+)
+
+overall_auto_ppv = (
+    auto_valid
+    / len(
+        auto_v31d
+    )
+    if len(
+        auto_v31d
+    )
+    else np.nan
+)
+
+total_valid = int(
+    v31d[
+        "Gold_Valid"
+    ].sum()
+)
+
+overall_auto_capture = (
+    auto_valid
+    / total_valid
+    if total_valid
+    else np.nan
+)
+
+manual_valid = int(
+    manual_v31d[
+        "Gold_Valid"
+    ].sum()
+)
+
+manual_invalid = (
+    len(
+        manual_v31d
+    )
+    - manual_valid
+)
+
+
+print(
+    "\n"
+    + "=" * 76
+)
+
+print(
+    "CATEGORY-SPECIFIC SELECTIVE POLICY — DEVELOPMENT"
+)
+
+print(
+    "=" * 76
+)
+
+print(
+    "Auto-retained:",
+    f"{len(auto_v31d):,}",
+)
+
+print(
+    "Auto-valid:",
+    f"{auto_valid:,}",
+)
+
+print(
+    "Auto-invalid:",
+    f"{auto_invalid:,}",
+)
+
+print(
+    "AUTO PPV:",
+    (
+        f"{overall_auto_ppv:.4f}"
+        if pd.notna(
+            overall_auto_ppv
+        )
+        else "NaN"
+    ),
+)
+
+print(
+    "AUTOMATIC VALID CAPTURE:",
+    f"{overall_auto_capture:.4f}",
+)
+
+print(
+    "Manual review:",
+    f"{len(manual_v31d):,}",
+)
+
+print(
+    "Valid routed to manual:",
+    f"{manual_valid:,}",
+)
+
+print(
+    "Invalid routed to manual:",
+    f"{manual_invalid:,}",
+)
+
+print(
+    "Permanent valid loss: 0"
+)
+
+print(
+    "=" * 76
+)
+
+
+# ------------------------------------------------------------
+# CATEGORY RESULTS AFTER POLICY
+# ------------------------------------------------------------
+
+category_final_rows = []
+
+
+for category, group in v31d.groupby(
+    "Evidence_Category",
+    dropna=False,
+):
+
+    auto_group = group.loc[
+        group[
+            "v31d_Decision"
+        ].eq(
+            "Auto_Retain"
+        )
+    ]
+
+    manual_group = group.loc[
+        group[
+            "v31d_Decision"
+        ].eq(
+            "Manual_Review"
+        )
+    ]
+
+    auto_n = len(
+        auto_group
+    )
+
+    auto_valid_n = int(
+        auto_group[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    valid_total = int(
+        group[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    category_final_rows.append({
+        "Evidence_Category":
+            category,
+
+        "Reviewed_N":
+            len(
+                group
+            ),
+
+        "Gold_Valid_N":
+            valid_total,
+
+        "Auto_N":
+            auto_n,
+
+        "Auto_Valid_N":
+            auto_valid_n,
+
+        "Auto_Invalid_N":
+            auto_n
+            - auto_valid_n,
+
+        "Auto_PPV":
+            (
+                auto_valid_n
+                / auto_n
+                if auto_n
+                else np.nan
+            ),
+
+        "Automatic_Valid_Capture":
+            (
+                auto_valid_n
+                / valid_total
+                if valid_total
+                else np.nan
+            ),
+
+        "Manual_N":
+            len(
+                manual_group
+            ),
+
+        "Valid_In_Manual":
+            int(
+                manual_group[
+                    "Gold_Valid"
+                ].sum()
+            ),
+    })
+
+
+category_final_v31d = pd.DataFrame(
+    category_final_rows
+).sort_values(
+    "Auto_PPV",
+    ascending=False,
+    na_position="last",
+)
+
+
+display(
+    category_final_v31d
+)
+
+
+# ------------------------------------------------------------
+# EXPORT
+# ------------------------------------------------------------
+
+category_threshold_scan.to_csv(
+    TABLE_DIR
+    / "16_v31d_Category_Threshold_Search.csv",
+    index=False,
+)
+
+category_policy_v31d.to_csv(
+    TABLE_DIR
+    / "17_v31d_Selected_Category_Policy.csv",
+    index=False,
+)
+
+category_final_v31d.to_csv(
+    TABLE_DIR
+    / "18_v31d_Development_Performance.csv",
+    index=False,
+)
+
+v31d.to_csv(
+    AUDIT_DIR
+    / "14_v31d_Development_Decisions.csv",
+    index=False,
+)
+
+
+print(
+    "\nPASS: category-specific selective policy completed."
+)
+
+=== CELL 28 (code) ===
+# ============================================================
+# PHASE 5C.1 — GROUPED BOOTSTRAP FOR v3.1d
+# ============================================================
+
+from numpy.random import default_rng
+
+BOOTSTRAP_ITERATIONS_V31D = 2000
+BOOTSTRAP_SEED_V31D = 20260810
+
+rng = default_rng(
+    BOOTSTRAP_SEED_V31D
+)
+
+boot = v31d.copy()
+
+boot[
+    "_Bootstrap_Group"
+] = (
+    boot[
+        "PMID"
+    ]
+    .fillna(
+        boot[
+            "Validation_Record_ID"
+        ]
+    )
+    .astype(str)
+)
+
+group_ids = (
+    boot[
+        "_Bootstrap_Group"
+    ].unique()
+)
+
+bootstrap_rows_v31d = []
+
+
+for iteration in range(
+    BOOTSTRAP_ITERATIONS_V31D
+):
+
+    sampled_ids = rng.choice(
+        group_ids,
+        size=len(
+            group_ids
+        ),
+        replace=True,
+    )
+
+    pieces = []
+
+    for draw_index, group_id in enumerate(
+        sampled_ids
+    ):
+
+        part = boot.loc[
+            boot[
+                "_Bootstrap_Group"
+            ].eq(
+                group_id
+            )
+        ].copy()
+
+        part[
+            "_Bootstrap_Draw"
+        ] = draw_index
+
+        pieces.append(
+            part
+        )
+
+
+    sample = pd.concat(
+        pieces,
+        ignore_index=True,
+    )
+
+    auto_sample = sample.loc[
+        sample[
+            "v31d_Decision"
+        ].eq(
+            "Auto_Retain"
+        )
+    ]
+
+    if len(
+        auto_sample
+    ) == 0:
+        continue
+
+    valid_auto = int(
+        auto_sample[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    auto_ppv = (
+        valid_auto
+        / len(
+            auto_sample
+        )
+    )
+
+    valid_total = int(
+        sample[
+            "Gold_Valid"
+        ].sum()
+    )
+
+    auto_capture = (
+        valid_auto
+        / valid_total
+        if valid_total
+        else np.nan
+    )
+
+    bootstrap_rows_v31d.append({
+        "Iteration":
+            iteration,
+
+        "Auto_PPV":
+            auto_ppv,
+
+        "Automatic_Valid_Capture":
+            auto_capture,
+
+        "Auto_N":
+            len(
+                auto_sample
+            ),
+    })
+
+
+bootstrap_v31d = pd.DataFrame(
+    bootstrap_rows_v31d
+)
+
+
+bootstrap_summary_v31d = pd.DataFrame([
+    {
+        "Metric":
+            "Auto_PPV",
+
+        "Point_Estimate":
+            overall_auto_ppv,
+
+        "Bootstrap_CI_Low":
+            bootstrap_v31d[
+                "Auto_PPV"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_v31d[
+                "Auto_PPV"
+            ].quantile(
+                0.975
+            ),
+    },
+
+    {
+        "Metric":
+            "Automatic_Valid_Capture",
+
+        "Point_Estimate":
+            overall_auto_capture,
+
+        "Bootstrap_CI_Low":
+            bootstrap_v31d[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.025
+            ),
+
+        "Bootstrap_CI_High":
+            bootstrap_v31d[
+                "Automatic_Valid_Capture"
+            ].quantile(
+                0.975
+            ),
+    },
+])
+
+
+display(
+    bootstrap_summary_v31d
+)
+
+
+bootstrap_summary_v31d.to_csv(
+    TABLE_DIR
+    / "19_v31d_Bootstrap_Stability.csv",
+    index=False,
+)
+
+bootstrap_v31d.to_csv(
+    AUDIT_DIR
+    / "15_v31d_Bootstrap_Iterations.csv",
+    index=False,
+)
+
+
+print(
+    "PASS: v3.1d grouped bootstrap completed."
+)
+
+=== CELL 29 (code) ===
+# ============================================================
+# PHASE 5C.1 — APPLY FINAL v3.1d POLICY TO FULL CORPUS
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import re
+
+
+# ------------------------------------------------------------
+# Safety checks
+# ------------------------------------------------------------
+
+required_objects = [
+    "v3_all",
+    "calibrator",
+    "numeric_features",
+    "categorical_features",
+    "threshold_map_v31d",
+    "strict_plasmid_valid",
+]
+
+missing_objects = [
+    name
+    for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise RuntimeError(
+        "Missing objects from earlier cells: "
+        + ", ".join(missing_objects)
+        + "\nRun the preceding Phase 5C.1 cells in the same runtime."
+    )
+
+
+# ------------------------------------------------------------
+# Refit final calibrator using ALL development records
+#
+# IMPORTANT:
+# OOF probabilities were used for threshold selection.
+# Once thresholds are frozen, we may fit the calibration model
+# on the full development set for application to unseen corpus rows.
+# ------------------------------------------------------------
+
+calibrator.fit(
+    X,
+    y,
+)
+
+print("PASS: final calibrator fitted on complete development set.")
+
+
+# ------------------------------------------------------------
+# Full candidate table
+# ------------------------------------------------------------
+
+full_v31d = v3_all.copy()
+
+print(
+    "Full v3 candidate rows:",
+    f"{len(full_v31d):,}"
+)
+
+=== CELL 30 (code) ===
+# ============================================================
+# PHASE 5C.1 — APPLY FINAL v3.1d POLICY TO FULL CORPUS
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import re
+
+
+# ------------------------------------------------------------
+# Safety checks
+# ------------------------------------------------------------
+
+required_objects = [
+    "v3_all",
+    "calibrator",
+    "numeric_features",
+    "categorical_features",
+    "threshold_map_v31d",
+    "strict_plasmid_valid",
+]
+
+missing_objects = [
+    name
+    for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise RuntimeError(
+        "Missing objects from earlier cells: "
+        + ", ".join(missing_objects)
+        + "\nRun the preceding Phase 5C.1 cells in the same runtime."
+    )
+
+
+# ------------------------------------------------------------
+# Refit final calibrator using ALL development records
+#
+# IMPORTANT:
+# OOF probabilities were used for threshold selection.
+# Once thresholds are frozen, we may fit the calibration model
+# on the full development set for application to unseen corpus rows.
+# ------------------------------------------------------------
+
+calibrator.fit(
+    X,
+    y,
+)
+
+print("PASS: final calibrator fitted on complete development set.")
+
+
+# ------------------------------------------------------------
+# Full candidate table
+# ------------------------------------------------------------
+
+full_v31d = v3_all.copy()
+
+print(
+    "Full v3 candidate rows:",
+    f"{len(full_v31d):,}"
+)
+
+=== CELL 31 (code) ===
+# ============================================================
+# HARD / SOFT VETO CLASSIFICATION FOR FULL CORPUS
+# ============================================================
+
+classified_full = (
+    full_v31d[
+        "Rule_Reasons"
+    ]
+    .map(
+        classify_vetoes
+    )
+)
+
+
+full_v31d[
+    "Hard_Veto_Reasons"
+] = classified_full.map(
+    lambda x: " | ".join(
+        x[0]
+    )
+)
+
+
+full_v31d[
+    "Soft_Veto_Reasons"
+] = classified_full.map(
+    lambda x: " | ".join(
+        x[1]
+    )
+)
+
+
+full_v31d[
+    "Other_Veto_Reasons"
+] = classified_full.map(
+    lambda x: " | ".join(
+        x[2]
+    )
+)
+
+
+full_v31d[
+    "Hard_Veto"
+] = (
+    full_v31d[
+        "Hard_Veto_Reasons"
+    ]
+    .ne("")
+)
+
+
+full_v31d[
+    "Soft_Veto"
+] = (
+    full_v31d[
+        "Soft_Veto_Reasons"
+    ]
+    .ne("")
+)
+
+
+display(
+    full_v31d[
+        [
+            "Hard_Veto",
+            "Soft_Veto",
+        ]
+    ]
+    .value_counts(
+        dropna=False
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 32 (code) ===
+# ============================================================
+# STRICT Plasmid/MGE LEXICAL VALIDATION
+# ============================================================
+
+full_v31d[
+    "Plasmid_Lexically_Valid"
+] = True
+
+
+plasmid_mask = (
+    full_v31d[
+        "Evidence_Category"
+    ]
+    .eq(
+        "Plasmid_MGE"
+    )
+)
+
+
+full_v31d.loc[
+    plasmid_mask,
+    "Plasmid_Lexically_Valid"
+] = (
+    full_v31d.loc[
+        plasmid_mask,
+        "Matched_Terms",
+    ]
+    .map(
+        strict_plasmid_valid
+    )
+)
+
+
+invalid_plasmid_rows = (
+    full_v31d.loc[
+        plasmid_mask
+        & ~full_v31d[
+            "Plasmid_Lexically_Valid"
+        ]
+    ]
+    .copy()
+)
+
+
+print(
+    "Invalid Plasmid/MGE lexical matches:",
+    f"{len(invalid_plasmid_rows):,}"
+)
+
+
+display(
+    invalid_plasmid_rows[
+        [
+            "Phase4_v3_Evidence_ID",
+            "Matched_Terms",
+            "Sentence_Text",
+            "PMID",
+        ]
+    ].head(30)
+)
+
+
+invalid_plasmid_rows.to_csv(
+    AUDIT_DIR
+    / "16_Invalid_Plasmid_MGE_Lexical_Matches.csv",
+    index=False,
+)
+
+=== CELL 33 (code) ===
+print("full_v31d columns:")
+print(full_v31d.columns.tolist())
+
+print("\nProbability-related columns:")
+print([
+    c for c in full_v31d.columns
+    if "Prob" in c or "prob" in c
+])
+
+=== CELL 34 (code) ===
+# ============================================================
+# REBUILD NLP_v31d_Probability SAFELY
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import re
+
+
+# ------------------------------------------------------------
+# Check required objects from earlier development cells
+# ------------------------------------------------------------
+
+required_objects = [
+    "calibrator",
+    "numeric_features",
+    "categorical_features",
+    "X",
+    "y",
+]
+
+missing_objects = [
+    name
+    for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise RuntimeError(
+        "Missing required objects: "
+        + ", ".join(missing_objects)
+        + "\nRe-run the OOF calibration/model-building cells first."
+    )
+
+
+# ------------------------------------------------------------
+# Fit final calibrator on complete development set
+# ------------------------------------------------------------
+
+calibrator.fit(X, y)
+
+print("PASS: calibrator fitted.")
+
+
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+
+def robust_bool_full(value):
+
+    if pd.isna(value):
+        return False
+
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+
+    return (
+        str(value)
+        .strip()
+        .casefold()
+        in {
+            "true",
+            "1",
+            "yes",
+            "y",
+        }
+    )
+
+
+def canonical_full(value):
+
+    if pd.isna(value):
+        return ""
+
+    text = str(value).strip().casefold()
+
+    text = (
+        text
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("≤", "<=")
+        .replace("≥", ">=")
+    )
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text,
+    )
+
+    return text
+
+
+# ------------------------------------------------------------
+# Required Boolean source features
+# ------------------------------------------------------------
+
+for col in [
+    "Has_Target_Anchor",
+    "Non_Target_Conflict",
+    "Negation_Flag",
+    "Assertion_Cue",
+    "Background_Cue",
+    "Rule_Keep",
+]:
+
+    if col not in full_v31d.columns:
+        full_v31d[col] = False
+
+    full_v31d[col] = (
+        full_v31d[col]
+        .map(robust_bool_full)
+    )
+
+
+# ------------------------------------------------------------
+# Original confidence feature
+# ------------------------------------------------------------
+
+if "NLP_v3_Raw_Score" in full_v31d.columns:
+
+    raw_conf = pd.to_numeric(
+        full_v31d["NLP_v3_Raw_Score"],
+        errors="coerce",
+    )
+
+else:
+
+    raw_conf = pd.Series(
+        np.nan,
+        index=full_v31d.index,
+    )
+
+
+if "NLP_v3_Final_Score" in full_v31d.columns:
+
+    final_conf = pd.to_numeric(
+        full_v31d["NLP_v3_Final_Score"],
+        errors="coerce",
+    )
+
+else:
+
+    final_conf = pd.Series(
+        np.nan,
+        index=full_v31d.index,
+    )
+
+
+full_v31d["Original_Confidence"] = (
+    raw_conf
+    .fillna(final_conf)
+    .fillna(0.50)
+)
+
+
+# ------------------------------------------------------------
+# Candidate-in-sentence feature
+# ------------------------------------------------------------
+
+def candidate_in_sentence_full(row):
+
+    candidate = canonical_full(
+        row.get("Matched_Terms")
+    )
+
+    sentence = canonical_full(
+        row.get("Sentence_Text")
+    )
+
+    if not candidate:
+        return False
+
+    pieces = [
+        p.strip()
+        for p in re.split(
+            r"[;|]",
+            candidate,
+        )
+        if p.strip()
+    ]
+
+    return any(
+        p in sentence
+        for p in pieces
+    )
+
+
+full_v31d["Candidate_In_Sentence"] = (
+    full_v31d.apply(
+        candidate_in_sentence_full,
+        axis=1,
+    )
+)
+
+
+# ------------------------------------------------------------
+# Build exact feature schema expected by calibrator
+# ------------------------------------------------------------
+
+for col in numeric_features:
+
+    if col not in full_v31d.columns:
+        full_v31d[col] = 0.0
+
+    full_v31d[col] = pd.to_numeric(
+        full_v31d[col],
+        errors="coerce",
+    ).fillna(0.0)
+
+
+for col in categorical_features:
+
+    if col not in full_v31d.columns:
+        full_v31d[col] = "Missing"
+
+    full_v31d[col] = (
+        full_v31d[col]
+        .fillna("Missing")
+        .astype(str)
+    )
+
+
+X_full_v31d = full_v31d[
+    numeric_features
+    + categorical_features
+].copy()
+
+
+print(
+    "Prediction feature matrix:",
+    X_full_v31d.shape
+)
+
+
+# ------------------------------------------------------------
+# Generate full-corpus calibrated probabilities
+# ------------------------------------------------------------
+
+probabilities = calibrator.predict_proba(
+    X_full_v31d
+)[:, 1]
+
+
+full_v31d["NLP_v31d_Probability"] = (
+    probabilities
+)
+
+
+# ------------------------------------------------------------
+# QC
+# ------------------------------------------------------------
+
+assert (
+    full_v31d[
+        "NLP_v31d_Probability"
+    ].notna().all()
+)
+
+assert (
+    full_v31d[
+        "NLP_v31d_Probability"
+    ].between(
+        0,
+        1,
+        inclusive="both",
+    ).all()
+)
+
+
+print(
+    "PASS: NLP_v31d_Probability generated."
+)
+
+print(
+    "Rows:",
+    f"{len(full_v31d):,}"
+)
+
+print(
+    "Probability min:",
+    round(
+        full_v31d[
+            "NLP_v31d_Probability"
+        ].min(),
+        4,
+    )
+)
+
+print(
+    "Probability mean:",
+    round(
+        full_v31d[
+            "NLP_v31d_Probability"
+        ].mean(),
+        4,
+    )
+)
+
+print(
+    "Probability max:",
+    round(
+        full_v31d[
+            "NLP_v31d_Probability"
+        ].max(),
+        4,
+    )
+)
+
+
+display(
+    full_v31d[
+        [
+            "Phase4_v3_Evidence_ID",
+            "Evidence_Category",
+            "Matched_Terms",
+            "NLP_v31d_Probability",
+        ]
+    ].head(20)
+)
+
+=== CELL 35 (code) ===
+print(
+    "NLP_v31d_Probability exists:",
+    "NLP_v31d_Probability" in full_v31d.columns
+)
+
+print(
+    "Missing probabilities:",
+    int(
+        full_v31d[
+            "NLP_v31d_Probability"
+        ].isna().sum()
+    )
+)
+
+print(
+    "Out-of-range probabilities:",
+    int(
+        (
+            ~full_v31d[
+                "NLP_v31d_Probability"
+            ].between(0, 1)
+        ).sum()
+    )
+)
+
+display(
+    full_v31d[
+        [
+            "Phase4_v3_Evidence_ID",
+            "Evidence_Category",
+            "Matched_Terms",
+            "NLP_v3_Calibrated_Probability",
+            "NLP_v31d_Probability",
+        ]
+    ].head(20)
+)
+
+=== CELL 36 (code) ===
+# ============================================================
+# PRE-DECISION SAFETY CHECK
+# ============================================================
+
+required = [
+    "NLP_v31d_Probability",
+    "Hard_Veto",
+    "Soft_Veto",
+    "Rule_Keep",
+    "Plasmid_Lexically_Valid",
+    "Evidence_Category",
+]
+
+missing = [
+    c for c in required
+    if c not in full_v31d.columns
+]
+
+if missing:
+    raise RuntimeError(
+        "Cannot run v3.1d decision layer. Missing columns:\n"
+        + "\n".join(missing)
+    )
+
+print("PASS: all v3.1d decision prerequisites exist.")
+
+print("\nFrozen automated categories:")
+print(sorted(AUTO_TEST_CATEGORIES_V31D))
+
+print("\nManual-only categories:")
+print(sorted(MANUAL_ONLY_CATEGORIES_V31D))
+
+print("\nFrozen thresholds:")
+display(
+    pd.DataFrame(
+        sorted(
+            threshold_map_v31d.items()
+        ),
+        columns=[
+            "Evidence_Category",
+            "Threshold",
+        ],
+    )
+)
+
+# Check known plasmid lexical artefacts
+bad_plasmid_examples = full_v31d.loc[
+    full_v31d["Evidence_Category"].eq("Plasmid_MGE")
+    & full_v31d["Matched_Terms"]
+        .astype(str)
+        .str.casefold()
+        .isin([
+            "incubation",
+            "including",
+            "included",
+            "increase",
+            "increased",
+            "increasing",
+            "incidence",
+        ])
+]
+
+print(
+    "\nKnown Inc* lexical artefacts:",
+    len(bad_plasmid_examples)
+)
+
+if not bad_plasmid_examples.empty:
+    display(
+        bad_plasmid_examples[
+            [
+                "Phase4_v3_Evidence_ID",
+                "Matched_Terms",
+                "Plasmid_Lexically_Valid",
+                "NLP_v31d_Probability",
+            ]
+        ].head(20)
+    )
+
+    assert not bad_plasmid_examples[
+        "Plasmid_Lexically_Valid"
+    ].any(), (
+        "ERROR: one or more known Inc* lexical artefacts "
+        "are still considered valid plasmid terms."
+    )
+
+print("\nPASS: plasmid lexical safeguard is active.")
+
+=== CELL 37 (code) ===
+# ============================================================
+# FULL-CORPUS v3.1d SELECTIVE DECISION POLICY
+# ============================================================
+
+# ------------------------------------------------------------
+# Resistance gene recovery rule
+# ------------------------------------------------------------
+
+full_v31d[
+    "ResistanceGene_Recovery"
+] = (
+    full_v31d[
+        "Evidence_Category"
+    ].eq(
+        "Resistance_Gene"
+    )
+    & full_v31d[
+        "Soft_Veto"
+    ]
+    & ~full_v31d[
+        "Hard_Veto"
+    ]
+)
+
+
+# ------------------------------------------------------------
+# Base automatic candidate
+# ------------------------------------------------------------
+
+full_v31d[
+    "Base_Auto_Candidate"
+] = (
+    full_v31d[
+        "Evidence_Category"
+    ].isin(
+        AUTO_TEST_CATEGORIES_V31D
+    )
+    & ~full_v31d[
+        "Hard_Veto"
+    ]
+    & full_v31d[
+        "Plasmid_Lexically_Valid"
+    ]
+    & (
+        full_v31d[
+            "Rule_Keep"
+        ]
+        | full_v31d[
+            "ResistanceGene_Recovery"
+        ]
+    )
+)
+
+
+# ------------------------------------------------------------
+# Apply frozen category-specific thresholds
+# ------------------------------------------------------------
+
+def full_decision_v31d(row):
+
+    category = row[
+        "Evidence_Category"
+    ]
+
+    # Context-sensitive categories are always reviewed.
+    if (
+        category
+        in MANUAL_ONLY_CATEGORIES_V31D
+    ):
+        return "Manual_Review"
+
+    # Category did not qualify for development automation.
+    if (
+        category
+        not in threshold_map_v31d
+    ):
+        return "Manual_Review"
+
+    # Hard veto cannot be auto accepted.
+    if bool(
+        row[
+            "Hard_Veto"
+        ]
+    ):
+        return "Manual_Review"
+
+    # Lexically invalid plasmid candidate.
+    if (
+        category
+        == "Plasmid_MGE"
+        and not bool(
+            row[
+                "Plasmid_Lexically_Valid"
+            ]
+        )
+    ):
+        return "Manual_Review"
+
+    # Must belong to candidate pool.
+    if not bool(
+        row[
+            "Base_Auto_Candidate"
+        ]
+    ):
+        return "Manual_Review"
+
+    threshold = float(
+        threshold_map_v31d[
+            category
+        ]
+    )
+
+    probability = float(
+        row[
+            "NLP_v31d_Probability"
+        ]
+    )
+
+    if (
+        probability
+        >= threshold
+    ):
+        return "Auto_Retain"
+
+    return "Manual_Review"
+
+
+full_v31d[
+    "NLP_v31d_Decision"
+] = full_v31d.apply(
+    full_decision_v31d,
+    axis=1,
+)
+
+
+full_v31d[
+    "NLP_v31d_Category_Threshold"
+] = (
+    full_v31d[
+        "Evidence_Category"
+    ]
+    .map(
+        threshold_map_v31d
+    )
+)
+
+
+print(
+    "Full-corpus v3.1d decisions:"
+)
+
+display(
+    full_v31d[
+        "NLP_v31d_Decision"
+    ]
+    .value_counts(
+        dropna=False
+    )
+    .rename_axis(
+        "Decision"
+    )
+    .reset_index(
+        name="Evidence_Rows"
+    )
+)
+
+=== CELL 38 (code) ===
+# ============================================================
+# POST-DECISION QC — FULL CORPUS v3.1d
+# ============================================================
+
+decision_counts = (
+    full_v31d[
+        "NLP_v31d_Decision"
+    ]
+    .value_counts(dropna=False)
+    .rename_axis("Decision")
+    .reset_index(name="Evidence_Rows")
+)
+
+print("Full-corpus decision counts:")
+display(decision_counts)
+
+
+# ------------------------------------------------------------
+# 1. Every record must have a valid decision
+# ------------------------------------------------------------
+
+assert (
+    full_v31d[
+        "NLP_v31d_Decision"
+    ]
+    .notna()
+    .all()
+)
+
+assert set(
+    full_v31d[
+        "NLP_v31d_Decision"
+    ].unique()
+).issubset(
+    {
+        "Auto_Retain",
+        "Manual_Review",
+    }
+)
+
+
+# ------------------------------------------------------------
+# 2. Hard veto can never be auto-retained
+# ------------------------------------------------------------
+
+hard_auto = full_v31d.loc[
+    full_v31d["Hard_Veto"]
+    & full_v31d[
+        "NLP_v31d_Decision"
+    ].eq("Auto_Retain")
+]
+
+print(
+    "Hard-veto rows auto-retained:",
+    len(hard_auto)
+)
+
+assert hard_auto.empty
+
+
+# ------------------------------------------------------------
+# 3. Invalid plasmid/MGE terms can never be auto-retained
+# ------------------------------------------------------------
+
+bad_plasmid_auto = full_v31d.loc[
+    full_v31d[
+        "Evidence_Category"
+    ].eq("Plasmid_MGE")
+    & ~full_v31d[
+        "Plasmid_Lexically_Valid"
+    ]
+    & full_v31d[
+        "NLP_v31d_Decision"
+    ].eq("Auto_Retain")
+]
+
+print(
+    "Invalid plasmid/MGE rows auto-retained:",
+    len(bad_plasmid_auto)
+)
+
+assert bad_plasmid_auto.empty
+
+
+# ------------------------------------------------------------
+# 4. Manual-only categories can never be auto-retained
+# ------------------------------------------------------------
+
+manual_only_auto = full_v31d.loc[
+    full_v31d[
+        "Evidence_Category"
+    ].isin(
+        MANUAL_ONLY_CATEGORIES_V31D
+    )
+    & full_v31d[
+        "NLP_v31d_Decision"
+    ].eq("Auto_Retain")
+]
+
+print(
+    "Manual-only category rows auto-retained:",
+    len(manual_only_auto)
+)
+
+assert manual_only_auto.empty
+
+
+# ------------------------------------------------------------
+# 5. Only categories with frozen thresholds may auto-retain
+# ------------------------------------------------------------
+
+auto_categories_observed = set(
+    full_v31d.loc[
+        full_v31d[
+            "NLP_v31d_Decision"
+        ].eq("Auto_Retain"),
+        "Evidence_Category",
+    ]
+    .dropna()
+    .astype(str)
+)
+
+threshold_categories = set(
+    threshold_map_v31d.keys()
+)
+
+unexpected_auto_categories = (
+    auto_categories_observed
+    - threshold_categories
+)
+
+print(
+    "Observed auto-retained categories:",
+    sorted(auto_categories_observed)
+)
+
+print(
+    "Unexpected auto-retained categories:",
+    sorted(unexpected_auto_categories)
+)
+
+assert not unexpected_auto_categories
+
+
+# ------------------------------------------------------------
+# 6. Auto-retained records must satisfy their frozen threshold
+# ------------------------------------------------------------
+
+auto_rows = full_v31d.loc[
+    full_v31d[
+        "NLP_v31d_Decision"
+    ].eq("Auto_Retain")
+].copy()
+
+threshold_violation = auto_rows.loc[
+    auto_rows[
+        "NLP_v31d_Probability"
+    ]
+    < auto_rows[
+        "NLP_v31d_Category_Threshold"
+    ]
+]
+
+print(
+    "Auto-retained rows below threshold:",
+    len(threshold_violation)
+)
+
+assert threshold_violation.empty
+
+
+# ------------------------------------------------------------
+# 7. Genome-wide corpus accounting
+# ------------------------------------------------------------
+
+assert (
+    len(full_v31d)
+    == decision_counts[
+        "Evidence_Rows"
+    ].sum()
+)
+
+print(
+    "\nTotal evidence rows:",
+    f"{len(full_v31d):,}"
+)
+
+print(
+    "Auto-retained:",
+    f"{len(auto_rows):,}"
+)
+
+print(
+    "Manual review:",
+    f"{full_v31d['NLP_v31d_Decision'].eq('Manual_Review').sum():,}"
+)
+
+print(
+    "Automatic fraction:",
+    f"{100 * len(auto_rows) / len(full_v31d):.2f}%"
+)
+
+print(
+    "\nPASS: full-corpus v3.1d selective decisions passed all QC."
+)
+
+=== CELL 39 (code) ===
+category_decisions = (
+    full_v31d
+    .groupby(
+        [
+            "Evidence_Category",
+            "NLP_v31d_Decision",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Evidence_Rows"
+    )
+)
+
+category_pivot = (
+    category_decisions
+    .pivot_table(
+        index="Evidence_Category",
+        columns="NLP_v31d_Decision",
+        values="Evidence_Rows",
+        aggfunc="sum",
+        fill_value=0,
+    )
+    .reset_index()
+)
+
+for col in [
+    "Auto_Retain",
+    "Manual_Review",
+]:
+    if col not in category_pivot.columns:
+        category_pivot[col] = 0
+
+category_pivot["Total"] = (
+    category_pivot["Auto_Retain"]
+    + category_pivot["Manual_Review"]
+)
+
+category_pivot["Auto_Percent"] = (
+    100
+    * category_pivot["Auto_Retain"]
+    / category_pivot["Total"]
+)
+
+display(
+    category_pivot.sort_values(
+        "Total",
+        ascending=False,
+    )
+)
+
+=== CELL 40 (code) ===
+# ============================================================
+# PHASE 5C.1 — EXPORT AUTHORITATIVE v3.1d EVIDENCE LEDGERS
+# ============================================================
+
+from pathlib import Path
+from datetime import datetime, timezone
+import pandas as pd
+import numpy as np
+
+
+# ------------------------------------------------------------
+# Output folders
+# ------------------------------------------------------------
+
+V31D_FINAL_DIR = (
+    PHASE5C1_DIR
+    / "Phase4_v31d_Final"
+)
+
+V31D_FINAL_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+# ------------------------------------------------------------
+# Split evidence
+# ------------------------------------------------------------
+
+auto_evidence_v31d = (
+    full_v31d.loc[
+        full_v31d[
+            "NLP_v31d_Decision"
+        ].eq(
+            "Auto_Retain"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+manual_evidence_v31d = (
+    full_v31d.loc[
+        full_v31d[
+            "NLP_v31d_Decision"
+        ].eq(
+            "Manual_Review"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+# ------------------------------------------------------------
+# Final status labels
+# ------------------------------------------------------------
+
+auto_evidence_v31d[
+    "Phase4_Final_Status"
+] = (
+    "Development_Frozen_Auto_Retained_Pending_Heldout_Confirmation"
+)
+
+manual_evidence_v31d[
+    "Phase4_Final_Status"
+] = (
+    "Abstained_Pending_Human_Validation"
+)
+
+
+# ------------------------------------------------------------
+# Sanity checks
+# ------------------------------------------------------------
+
+assert len(
+    auto_evidence_v31d
+) == 961
+
+assert (
+    len(auto_evidence_v31d)
+    + len(manual_evidence_v31d)
+    == len(full_v31d)
+)
+
+assert (
+    auto_evidence_v31d[
+        "Phase4_v3_Evidence_ID"
+    ].is_unique
+)
+
+assert (
+    manual_evidence_v31d[
+        "Phase4_v3_Evidence_ID"
+    ].is_unique
+)
+
+
+# ------------------------------------------------------------
+# Export
+# ------------------------------------------------------------
+
+full_v31d.to_csv(
+    V31D_FINAL_DIR
+    / "01_Phase4_v31d_All_Evidence.csv",
+    index=False,
+)
+
+auto_evidence_v31d.to_csv(
+    V31D_FINAL_DIR
+    / "02_Phase4_v31d_Auto_Retained_Evidence.csv",
+    index=False,
+)
+
+manual_evidence_v31d.to_csv(
+    V31D_FINAL_DIR
+    / "03_Phase4_v31d_Manual_Review_Evidence.csv",
+    index=False,
+)
+
+
+# Parquet versions
+full_v31d.to_parquet(
+    V31D_FINAL_DIR
+    / "01_Phase4_v31d_All_Evidence.parquet",
+    index=False,
+)
+
+auto_evidence_v31d.to_parquet(
+    V31D_FINAL_DIR
+    / "02_Phase4_v31d_Auto_Retained_Evidence.parquet",
+    index=False,
+)
+
+
+# ------------------------------------------------------------
+# Summary
+# ------------------------------------------------------------
+
+export_summary = pd.DataFrame([
+    {
+        "Metric": "Total_v31d_evidence",
+        "Value": len(full_v31d),
+    },
+    {
+        "Metric": "Auto_retained_evidence",
+        "Value": len(auto_evidence_v31d),
+    },
+    {
+        "Metric": "Manual_review_evidence",
+        "Value": len(manual_evidence_v31d),
+    },
+    {
+        "Metric": "Automatic_fraction_percent",
+        "Value": (
+            100
+            * len(auto_evidence_v31d)
+            / len(full_v31d)
+        ),
+    },
+])
+
+display(export_summary)
+
+export_summary.to_csv(
+    V31D_FINAL_DIR
+    / "04_Phase4_v31d_Export_Summary.csv",
+    index=False,
+)
+
+print(
+    "\nPASS: authoritative v3.1d evidence ledgers exported."
+)
+
+=== CELL 41 (code) ===
+# ============================================================
+# AUTO-RETAINED CATEGORY / VALUE QC
+# ============================================================
+
+auto_category_summary = (
+    auto_evidence_v31d
+    .groupby(
+        "Evidence_Category",
+        dropna=False,
+    )
+    .agg(
+        Evidence_Rows=(
+            "Phase4_v3_Evidence_ID",
+            "size",
+        ),
+        Unique_PMIDs=(
+            "PMID",
+            "nunique",
+        ),
+        Mean_Probability=(
+            "NLP_v31d_Probability",
+            "mean",
+        ),
+        Min_Probability=(
+            "NLP_v31d_Probability",
+            "min",
+        ),
+        Max_Probability=(
+            "NLP_v31d_Probability",
+            "max",
+        ),
+    )
+    .reset_index()
+    .sort_values(
+        "Evidence_Rows",
+        ascending=False,
+    )
+)
+
+display(auto_category_summary)
+
+
+print("\nTop retained Resistance_Gene terms:")
+
+display(
+    auto_evidence_v31d.loc[
+        auto_evidence_v31d[
+            "Evidence_Category"
+        ].eq("Resistance_Gene"),
+        "Matched_Terms",
+    ]
+    .value_counts()
+    .head(30)
+    .rename_axis("Matched_Terms")
+    .reset_index(name="Rows")
+)
+
+
+print("\nTop retained Antibiotic_AST terms:")
+
+display(
+    auto_evidence_v31d.loc[
+        auto_evidence_v31d[
+            "Evidence_Category"
+        ].eq("Antibiotic_AST"),
+        "Matched_Terms",
+    ]
+    .value_counts()
+    .head(30)
+    .rename_axis("Matched_Terms")
+    .reset_index(name="Rows")
+)
+
+
+auto_category_summary.to_csv(
+    V31D_FINAL_DIR
+    / "05_Auto_Retained_Category_Summary.csv",
+    index=False,
+)
+
+=== CELL 42 (code) ===
+# ============================================================
+# PHASE 5D — BUILD EXCLUSION SET FOR TRUE HELD-OUT VALIDATION
+# ============================================================
+
+import re
+
+
+def normalize_pmid_heldout(value):
+
+    if pd.isna(value):
+        return ""
+
+    text = str(value).strip()
+
+    text = re.sub(
+        r"\.0$",
+        "",
+        text,
+    )
+
+    if text.casefold() in {
+        "",
+        "nan",
+        "none",
+        "<na>",
+    }:
+        return ""
+
+    return text
+
+
+def canonical_heldout_text(value):
+
+    if pd.isna(value):
+        return ""
+
+    text = str(value).strip().casefold()
+
+    text = (
+        text
+        .replace("–", "-")
+        .replace("—", "-")
+    )
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text,
+    )
+
+    return text
+
+
+def heldout_key(
+    pmid,
+    category,
+    sentence,
+):
+
+    return "||".join([
+        normalize_pmid_heldout(
+            pmid
+        ),
+        canonical_heldout_text(
+            category
+        ),
+        canonical_heldout_text(
+            sentence
+        ),
+    ])
+
+
+# ------------------------------------------------------------
+# Development-reviewed records
+# ------------------------------------------------------------
+
+development_keys = set(
+    dev.apply(
+        lambda r: heldout_key(
+            r.get("PMID"),
+            r.get("Evidence_Category"),
+            r.get("Evidence_Text"),
+        ),
+        axis=1,
+    )
+)
+
+
+# ------------------------------------------------------------
+# Earlier held-out workbooks
+# Even unopened/reviewed samples should be excluded.
+# ------------------------------------------------------------
+
+previous_keys = set()
+
+
+possible_old_workbooks = [
+    (
+        PHASE5C_DIR
+        / "heldout_validation"
+        / "Phase5D_NLP_v3_Heldout_Validation_Workbook.xlsx"
+    ),
+
+    (
+        PHASE5C1_DIR
+        / "heldout_validation"
+        / "Phase5D_NLP_v31_Fresh_Heldout_Validation_Workbook.xlsx"
+    ),
+]
+
+
+for path in possible_old_workbooks:
+
+    if not path.exists():
+        continue
+
+    try:
+
+        old = pd.read_excel(
+            path,
+            sheet_name="Review_Queue",
+            dtype="string",
+        )
+
+        sentence_column = (
+            "Sentence_Text"
+            if "Sentence_Text" in old.columns
+            else "Evidence_Text"
+        )
+
+        for _, row in old.iterrows():
+
+            previous_keys.add(
+                heldout_key(
+                    row.get("PMID"),
+                    row.get("Evidence_Category"),
+                    row.get(sentence_column),
+                )
+            )
+
+        print(
+            "Excluded old held-out workbook:",
+            path.name,
+            "rows:",
+            len(old),
+        )
+
+    except Exception as exc:
+
+        print(
+            "WARNING: could not inspect",
+            path,
+            str(exc),
+        )
+
+
+all_exposed_keys = (
+    development_keys
+    | previous_keys
+)
+
+
+full_v31d[
+    "_Phase5D_Heldout_Key"
+] = full_v31d.apply(
+    lambda r: heldout_key(
+        r.get("PMID"),
+        r.get("Evidence_Category"),
+        r.get("Sentence_Text"),
+    ),
+    axis=1,
+)
+
+
+full_v31d[
+    "Previously_Exposed"
+] = (
+    full_v31d[
+        "_Phase5D_Heldout_Key"
+    ].isin(
+        all_exposed_keys
+    )
+)
+
+
+print(
+    "\nDevelopment reviewed keys:",
+    len(development_keys)
+)
+
+print(
+    "Previous held-out keys:",
+    len(previous_keys)
+)
+
+print(
+    "Total exposed keys:",
+    len(all_exposed_keys)
+)
+
+print(
+    "Full-corpus rows previously exposed:",
+    int(
+        full_v31d[
+            "Previously_Exposed"
+        ].sum()
+    )
+)
+
+print(
+    "Fresh full-corpus rows:",
+    int(
+        (
+            ~full_v31d[
+                "Previously_Exposed"
+            ]
+        ).sum()
+    )
+)
+
+=== CELL 43 (code) ===
+# ============================================================
+# PHASE 5D — FRESH VALIDATION POOLS
+# ============================================================
+
+fresh_v31d = (
+    full_v31d.loc[
+        ~full_v31d[
+            "Previously_Exposed"
+        ]
+    ]
+    .copy()
+)
+
+
+fresh_auto_pool = (
+    fresh_v31d.loc[
+        fresh_v31d[
+            "NLP_v31d_Decision"
+        ].eq(
+            "Auto_Retain"
+        )
+    ]
+    .copy()
+)
+
+
+fresh_manual_pool = (
+    fresh_v31d.loc[
+        fresh_v31d[
+            "NLP_v31d_Decision"
+        ].eq(
+            "Manual_Review"
+        )
+    ]
+    .copy()
+)
+
+
+print(
+    "Fresh auto pool:",
+    f"{len(fresh_auto_pool):,}"
+)
+
+print(
+    "Fresh manual pool:",
+    f"{len(fresh_manual_pool):,}"
+)
+
+
+print("\nFresh auto pool by category:")
+
+display(
+    fresh_auto_pool[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="Rows"
+    )
+)
+
+=== CELL 44 (code) ===
+# ============================================================
+# PHASE 5D — PRIMARY AUTO-RETAINED HELD-OUT SAMPLE
+# ============================================================
+
+AUTO_HELDOUT_TARGET = 300
+MIN_CATEGORY_SAMPLE = 75
+
+rng_seed = 20260810
+
+
+auto_sample_parts = []
+
+
+category_counts = (
+    fresh_auto_pool[
+        "Evidence_Category"
+    ]
+    .value_counts()
+)
+
+
+for i, (
+    category,
+    category_n,
+) in enumerate(
+    category_counts.items()
+):
+
+    group = fresh_auto_pool.loc[
+        fresh_auto_pool[
+            "Evidence_Category"
+        ].eq(category)
+    ]
+
+    proportional = int(
+        round(
+            AUTO_HELDOUT_TARGET
+            * len(group)
+            / len(fresh_auto_pool)
+        )
+    )
+
+    sample_n = min(
+        len(group),
+        max(
+            MIN_CATEGORY_SAMPLE,
+            proportional,
+        )
+    )
+
+    auto_sample_parts.append(
+        group.sample(
+            n=sample_n,
+            random_state=(
+                rng_seed + i
+            ),
+        )
+    )
+
+
+phase5d_auto_sample = (
+    pd.concat(
+        auto_sample_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+)
+
+
+# If over 300, reduce carefully while protecting
+# a minimum representation from each category.
+if len(
+    phase5d_auto_sample
+) > AUTO_HELDOUT_TARGET:
+
+    protected_parts = []
+
+    remaining_parts = []
+
+    for i, (
+        category,
+        group,
+    ) in enumerate(
+        phase5d_auto_sample.groupby(
+            "Evidence_Category"
+        )
+    ):
+
+        protected_n = min(
+            MIN_CATEGORY_SAMPLE,
+            len(group),
+        )
+
+        protected = group.sample(
+            n=protected_n,
+            random_state=(
+                rng_seed
+                + 100
+                + i
+            ),
+        )
+
+        protected_parts.append(
+            protected
+        )
+
+        remaining_parts.append(
+            group.drop(
+                protected.index
+            )
+        )
+
+
+    protected_df = pd.concat(
+        protected_parts,
+        ignore_index=False,
+    )
+
+
+    remaining_df = pd.concat(
+        remaining_parts,
+        ignore_index=False,
+    )
+
+
+    remaining_needed = (
+        AUTO_HELDOUT_TARGET
+        - len(protected_df)
+    )
+
+
+    if (
+        remaining_needed > 0
+        and len(remaining_df)
+        > 0
+    ):
+
+        extra = remaining_df.sample(
+            n=min(
+                remaining_needed,
+                len(remaining_df),
+            ),
+            random_state=(
+                rng_seed + 999
+            ),
+        )
+
+        phase5d_auto_sample = pd.concat(
+            [
+                protected_df,
+                extra,
+            ],
+            ignore_index=True,
+        )
+
+    else:
+
+        phase5d_auto_sample = (
+            protected_df
+            .reset_index(drop=True)
+        )
+
+
+print(
+    "Primary auto-heldout N:",
+    len(
+        phase5d_auto_sample
+    )
+)
+
+
+display(
+    phase5d_auto_sample[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 45 (code) ===
+# ============================================================
+# PHASE 5D — ABSTENTION AUDIT
+# ============================================================
+
+MANUAL_AUDIT_TARGET = 150
+
+
+manual_sample_parts = []
+
+
+for i, (
+    category,
+    group,
+) in enumerate(
+    fresh_manual_pool.groupby(
+        "Evidence_Category"
+    )
+):
+
+    proportional = int(
+        round(
+            MANUAL_AUDIT_TARGET
+            * len(group)
+            / len(fresh_manual_pool)
+        )
+    )
+
+    sample_n = min(
+        len(group),
+        max(
+            5,
+            proportional,
+        )
+    )
+
+    manual_sample_parts.append(
+        group.sample(
+            n=sample_n,
+            random_state=(
+                20261810 + i
+            ),
+        )
+    )
+
+
+phase5d_manual_sample = (
+    pd.concat(
+        manual_sample_parts,
+        ignore_index=True,
+    )
+    .drop_duplicates(
+        "Phase4_v3_Evidence_ID"
+    )
+)
+
+
+if (
+    len(
+        phase5d_manual_sample
+    )
+    > MANUAL_AUDIT_TARGET
+):
+
+    phase5d_manual_sample = (
+        phase5d_manual_sample
+        .sample(
+            n=MANUAL_AUDIT_TARGET,
+            random_state=20261810,
+        )
+        .reset_index(drop=True)
+    )
+
+
+print(
+    "Abstention-audit N:",
+    len(
+        phase5d_manual_sample
+    )
+)
+
+
+display(
+    phase5d_manual_sample[
+        "Evidence_Category"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Evidence_Category"
+    )
+    .reset_index(
+        name="N"
+    )
+)
+
+=== CELL 46 (code) ===
+# ============================================================
+# PHASE 5D — FINAL FRESH HELD-OUT VALIDATION WORKBOOK
+# ============================================================
+
+from openpyxl import load_workbook
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment,
+)
+from openpyxl.worksheet.datavalidation import (
+    DataValidation,
+)
+from openpyxl.utils import get_column_letter
+
+
+PHASE5D_FINAL_DIR = (
+    PHASE5C1_DIR
+    / "Phase5D_Final_Heldout"
+)
+
+PHASE5D_FINAL_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+VALID_REVIEW_DECISIONS = [
+    "Accept",
+    "Reject",
+    "Correct",
+    "Insufficient_Evidence",
+    "Not_Applicable",
+]
+
+
+auto_review = (
+    phase5d_auto_sample
+    .copy()
+)
+
+auto_review[
+    "Validation_Stratum"
+] = (
+    "Auto_Retained_Primary"
+)
+
+
+manual_review = (
+    phase5d_manual_sample
+    .copy()
+)
+
+manual_review[
+    "Validation_Stratum"
+] = (
+    "Manual_Abstention_Audit"
+)
+
+
+phase5d_review = pd.concat(
+    [
+        auto_review,
+        manual_review,
+    ],
+    ignore_index=True,
+)
+
+
+phase5d_review[
+    "Validation_Record_ID"
+] = [
+    f"P5D_{i:06d}"
+    for i in range(
+        1,
+        len(
+            phase5d_review
+        ) + 1,
+    )
+]
+
+
+phase5d_review[
+    "Candidate_Value"
+] = (
+    phase5d_review[
+        "Matched_Terms"
+    ]
+)
+
+
+for col, default in {
+    "Reviewer_Decision":
+        pd.NA,
+
+    "Reviewer_Corrected_Value":
+        pd.NA,
+
+    "Reviewer_Name":
+        pd.NA,
+
+    "Reviewer_Date":
+        pd.NA,
+
+    "Reviewer_Confidence":
+        pd.NA,
+
+    "Reviewer_Notes":
+        pd.NA,
+}.items():
+
+    phase5d_review[col] = default
+
+
+review_columns = [
+    "Validation_Record_ID",
+    "Validation_Stratum",
+    "Phase4_v3_Evidence_ID",
+    "PMID",
+    "PMCID",
+    "Document_ID",
+    "Source_Type",
+    "Section",
+    "Evidence_Category",
+    "Candidate_Value",
+    "Sentence_Text",
+    "Context_Text",
+    "NLP_v31d_Probability",
+    "NLP_v31d_Category_Threshold",
+    "Rule_Reasons",
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]
+
+
+for col in review_columns:
+
+    if col not in phase5d_review.columns:
+        phase5d_review[col] = pd.NA
+
+
+phase5d_review = (
+    phase5d_review[
+        review_columns
+    ]
+)
+
+
+workbook_path = (
+    PHASE5D_FINAL_DIR
+    / "Phase5D_v31d_Final_Heldout_Validation_Workbook.xlsx"
+)
+
+
+instructions = pd.DataFrame({
+    "Instruction": [
+        (
+            "This is a fresh held-out validation set. "
+            "Do not use earlier development decisions."
+        ),
+        (
+            "Evaluate Candidate_Value using Sentence_Text "
+            "and Context_Text."
+        ),
+        (
+            "Accept when the extracted concept/value is "
+            "correctly supported."
+        ),
+        (
+            "Correct when the concept is supported but the "
+            "extracted value requires correction."
+        ),
+        (
+            "Reject wrong-category, unsupported, generic, "
+            "wrong-organism, method-only, or negated evidence."
+        ),
+        (
+            "Use Insufficient_Evidence only when the supplied "
+            "text cannot support a defensible decision."
+        ),
+        (
+            "Reviewer_Confidence represents confidence in the "
+            "reviewer's judgment, not NLP confidence."
+        ),
+        (
+            "Validation_Stratum must not influence the reviewer's "
+            "scientific decision."
+        ),
+    ]
+})
+
+
+with pd.ExcelWriter(
+    workbook_path,
+    engine="openpyxl",
+) as writer:
+
+    phase5d_review.to_excel(
+        writer,
+        sheet_name="Review_Queue",
+        index=False,
+    )
+
+    instructions.to_excel(
+        writer,
+        sheet_name="Instructions",
+        index=False,
+    )
+
+    pd.DataFrame({
+        "Allowed_Decisions":
+            VALID_REVIEW_DECISIONS
+    }).to_excel(
+        writer,
+        sheet_name="Allowed_Values",
+        index=False,
+    )
+
+
+wb = load_workbook(
+    workbook_path
+)
+
+ws = wb[
+    "Review_Queue"
+]
+
+ws.freeze_panes = "A2"
+ws.auto_filter.ref = ws.dimensions
+ws.sheet_view.showGridLines = False
+
+
+header_fill = PatternFill(
+    "solid",
+    fgColor="1F4E78",
+)
+
+header_font = Font(
+    color="FFFFFF",
+    bold=True,
+)
+
+review_fill = PatternFill(
+    "solid",
+    fgColor="D9EAF7",
+)
+
+
+for cell in ws[1]:
+
+    cell.fill = header_fill
+    cell.font = header_font
+
+    cell.alignment = Alignment(
+        horizontal="center",
+        vertical="center",
+        wrap_text=True,
+    )
+
+
+headers = {
+    cell.value:
+        cell.column
+    for cell in ws[1]
+}
+
+
+decision_letter = get_column_letter(
+    headers[
+        "Reviewer_Decision"
+    ]
+)
+
+dv = DataValidation(
+    type="list",
+    formula1='"'
+    + ",".join(
+        VALID_REVIEW_DECISIONS
+    )
+    + '"',
+    allow_blank=True,
+)
+
+ws.add_data_validation(dv)
+
+dv.add(
+    f"{decision_letter}2:"
+    f"{decision_letter}{ws.max_row}"
+)
+
+
+confidence_letter = get_column_letter(
+    headers[
+        "Reviewer_Confidence"
+    ]
+)
+
+dv_conf = DataValidation(
+    type="list",
+    formula1='"High,Moderate,Low"',
+    allow_blank=True,
+)
+
+ws.add_data_validation(
+    dv_conf
+)
+
+dv_conf.add(
+    f"{confidence_letter}2:"
+    f"{confidence_letter}{ws.max_row}"
+)
+
+
+for name in [
+    "Reviewer_Decision",
+    "Reviewer_Corrected_Value",
+    "Reviewer_Name",
+    "Reviewer_Date",
+    "Reviewer_Confidence",
+    "Reviewer_Notes",
+]:
+
+    column = headers[
+        name
+    ]
+
+    for row_number in range(
+        1,
+        ws.max_row + 1,
+    ):
+
+        ws.cell(
+            row=row_number,
+            column=column,
+        ).fill = review_fill
+
+
+for column_cells in ws.columns:
+
+    letter = get_column_letter(
+        column_cells[0].column
+    )
+
+    widths = [
+        len(str(cell.value))
+        if cell.value is not None
+        else 0
+        for cell in list(
+            column_cells
+        )[:250]
+    ]
+
+    ws.column_dimensions[
+        letter
+    ].width = min(
+        max(
+            widths + [10]
+        ) + 2,
+        65,
+    )
+
+
+for row in ws.iter_rows():
+
+    for cell in row:
+
+        cell.alignment = Alignment(
+            vertical="top",
+            wrap_text=True,
+        )
+
+
+wb.save(
+    workbook_path
+)
+
+
+print(
+    "PASS: Phase 5D workbook generated."
+)
+
+print(
+    "\nWorkbook:"
+)
+
+print(
+    workbook_path
+)
+
+print(
+    "\nPrimary auto-retained validation rows:",
+    len(auto_review)
+)
+
+print(
+    "Abstention-audit rows:",
+    len(manual_review)
+)
+
+print(
+    "Total reviewer rows:",
+    len(phase5d_review)
+)

@@ -1,0 +1,492 @@
+HISTORICAL SOURCE REFERENCE — Phase 03A
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/03_publication_metadata/notebooks/03A_BioProject_Publication_Linking_and_NLP_Enrichment.ipynb
+Original staged SHA-256: f2f2351b9072ff80f84748a35928244d74463dc2db9f9079aaf593d9d311ead8
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 3A: BioProject–Publication Linking and NLP Metadata Enrichment
+
+This notebook links unique BioProjects from the core cohort to PubMed/PMC, retrieves article metadata and accessible PMC full text, performs transparent rule-assisted NLP, creates a sentence-level evidence ledger, and maps evidence back to BioProjects and genomes.
+
+**Important:** Publication-level evidence is not automatically isolate-level truth. All NLP outputs require validation.
+
+=== CELL 1 (markdown) ===
+## 1. Mount Drive and install dependencies
+
+=== CELL 2 (code) ===
+from google.colab import drive
+drive.mount('/content/drive')
+
+=== CELL 3 (code) ===
+!pip -q install pandas==2.2.2 requests==2.32.4 lxml beautifulsoup4 openpyxl pyarrow tqdm
+
+=== CELL 4 (markdown) ===
+## 2. Configuration and secure NCBI credentials
+
+=== CELL 5 (code) ===
+from pathlib import Path
+from datetime import datetime, timezone
+from getpass import getpass
+import os
+import json
+import re
+import time
+import hashlib
+
+import pandas as pd
+import numpy as np
+import requests
+from tqdm.auto import tqdm
+from lxml import etree
+
+# ============================================================
+# PROJECT PATHS
+# ============================================================
+
+ROOT = Path("/content/drive/MyDrive/Klebsiella_Global_Genomics")
+
+VALIDATION_DIR = ROOT / "03_Validation"
+PUBLICATION_DIR = ROOT / "02_Publications"
+
+PUBLICATION_DIR.mkdir(parents=True, exist_ok=True)
+
+INPUT_CORE = VALIDATION_DIR / "Core_Eligible_Preliminary.parquet"
+
+if not INPUT_CORE.exists():
+    INPUT_CORE = VALIDATION_DIR / "Core_Eligible_Preliminary.csv"
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+CONFIG = {
+    "tool": "Klebsiella_Global_Genomics_Phase3A",
+
+    # Your contact email for NCBI E-utilities
+    "email": "replace-with-contact@example.invalid",
+
+    # Set to a small number such as 50 or 100 for an initial test.
+    # Use None to process every unique BioProject.
+    "max_bioprojects": None,
+
+    "pubmed_fetch_batch_size": 200,
+    "request_timeout_seconds": 90,
+    "max_retries": 5,
+
+    # NCBI request-rate controls
+    "sleep_without_api_key": 0.36,
+    "sleep_with_api_key": 0.11,
+
+    "fallback_search_enabled": True,
+    "fallback_search_max_results": 20,
+
+    "retrieve_pmc_full_text": True,
+    "max_pmc_articles": None,
+
+    "checkpoint_every": 100,
+    "minimum_nlp_confidence_export": 0.55,
+}
+
+# ============================================================
+# NCBI CREDENTIALS
+# ============================================================
+
+NCBI_EMAIL = CONFIG["email"]
+
+if not NCBI_EMAIL or "@" not in NCBI_EMAIL:
+    raise ValueError("A valid NCBI contact email address is required.")
+
+# The key is hidden while being pasted and is not written into the notebook.
+NCBI_API_KEY = getpass(
+    "Paste your NEW NCBI API key, or press Enter to continue without one: "
+).strip()
+
+if NCBI_API_KEY:
+    os.environ["NCBI_API_KEY"] = NCBI_API_KEY
+    print("NCBI API key loaded securely for this Colab runtime.")
+else:
+    print("Running without an NCBI API key at the lower request rate.")
+
+# ============================================================
+# BASIC VALIDATION
+# ============================================================
+
+print("\nConfiguration")
+print("-------------------------------")
+print("Project root:", ROOT)
+print("Input cohort:", INPUT_CORE)
+print("Input exists:", INPUT_CORE.exists())
+print("NCBI email:", NCBI_EMAIL)
+print("API key available:", bool(NCBI_API_KEY))
+print("Publication output directory:", PUBLICATION_DIR)
+
+if not INPUT_CORE.exists():
+    raise FileNotFoundError(
+        f"Core cohort was not found at:\n{INPUT_CORE}\n"
+        "Confirm that Phase 2A completed successfully."
+    )
+
+=== CELL 6 (markdown) ===
+## 3. Load the core cohort and summarize BioProjects
+
+=== CELL 7 (code) ===
+if INPUT_CORE.suffix.lower()=='.parquet':
+    core=pd.read_parquet(INPUT_CORE)
+else:
+    core=pd.read_csv(INPUT_CORE, low_memory=False)
+
+required=['Genome_ID','Assembly_Accession','BioSample_Accession','BioProject_Accession','Core_Eligibility_Preliminary']
+missing=[c for c in required if c not in core.columns]
+if missing: raise ValueError(f'Missing columns: {missing}')
+core=core.loc[core['Core_Eligibility_Preliminary'].fillna(False)].copy()
+
+def valid_accession(s):
+    x=s.astype('string').str.strip()
+    return s.notna() & x.ne('') & ~x.str.lower().isin(['nan','none','null','unknown','missing'])
+
+bioproject_counts=(core.loc[valid_accession(core['BioProject_Accession'])]
+    .groupby('BioProject_Accession')
+    .agg(Genome_Count=('Genome_ID','nunique'),Assembly_Count=('Assembly_Accession','nunique'),BioSample_Count=('BioSample_Accession','nunique'))
+    .reset_index().sort_values(['Genome_Count','BioProject_Accession'],ascending=[False,True]).reset_index(drop=True))
+if CONFIG['max_bioprojects'] is not None:
+    bioproject_counts=bioproject_counts.head(CONFIG['max_bioprojects']).copy()
+print(f'Core genomes: {len(core):,}')
+print(f'Unique BioProjects: {len(bioproject_counts):,}')
+display(bioproject_counts.head(20))
+
+=== CELL 8 (markdown) ===
+## 4. NCBI E-utilities client with caching and rate control
+
+=== CELL 9 (code) ===
+EUTILS='https://eutils.ncbi.nlm.nih.gov/entrez/eutils'
+CACHE_DIR=PUBLICATION_DIR/'cache'
+CACHE_DIR.mkdir(exist_ok=True)
+session=requests.Session()
+session.headers.update({'User-Agent':f"{CONFIG['tool']} ({CONFIG['email']})"})
+
+def delay(): return CONFIG['sleep_with_api_key'] if NCBI_API_KEY else CONFIG['sleep_without_api_key']
+
+def cache_path(endpoint,params,ext):
+    key=json.dumps({'endpoint':endpoint,'params':params},sort_keys=True,default=str)
+    return CACHE_DIR/f"{endpoint}_{hashlib.sha256(key.encode()).hexdigest()}.{ext}"
+
+def ncbi_get(endpoint,params,retmode='text',use_cache=True):
+    params=dict(params); params.update({'tool':CONFIG['tool'],'email':CONFIG['email']})
+    if NCBI_API_KEY: params['api_key']=NCBI_API_KEY
+    ext='json' if retmode=='json' else 'txt'; cp=cache_path(endpoint,params,ext)
+    if use_cache and cp.exists():
+        raw=cp.read_bytes(); return json.loads(raw.decode()) if retmode=='json' else raw
+    last=None
+    for attempt in range(1,CONFIG['max_retries']+1):
+        try:
+            r=session.get(f'{EUTILS}/{endpoint}.fcgi',params=params,timeout=CONFIG['request_timeout_seconds'])
+            if r.status_code==429:
+                time.sleep(min(60,2**attempt)); continue
+            r.raise_for_status(); cp.write_bytes(r.content); time.sleep(delay())
+            return r.json() if retmode=='json' else r.content
+        except Exception as e:
+            last=e; time.sleep(min(60,2**attempt))
+    raise RuntimeError(f'NCBI request failed: {endpoint}; {last}')
+
+=== CELL 10 (markdown) ===
+## 5. Direct BioProject-to-PubMed links with checkpoints
+
+=== CELL 11 (code) ===
+DIRECT_CP=PUBLICATION_DIR/'BioProject_PubMed_Direct_Links_checkpoint.csv'
+if DIRECT_CP.exists():
+    direct=pd.read_csv(DIRECT_CP,dtype='string'); done=set(direct['BioProject_Accession'].dropna())
+else:
+    direct=pd.DataFrame(columns=['BioProject_Accession','BioProject_Entrez_ID','PMID','Link_Method','Link_Confidence','Query_Status']); done=set()
+
+def esearch_bioproject(acc):
+    d=ncbi_get('esearch',{'db':'bioproject','term':f'{acc}[Project Accession]','retmode':'json','retmax':10},retmode='json')
+    return d.get('esearchresult',{}).get('idlist',[])
+
+def elink_pubmed(pid):
+    raw=ncbi_get('elink',{'dbfrom':'bioproject','db':'pubmed','id':pid,'retmode':'xml'})
+    root=etree.fromstring(raw)
+    return sorted(set(root.xpath(".//LinkSetDb[DbTo='pubmed']/Link/Id/text()")))
+
+rows=[]
+for i,acc in enumerate(tqdm([x for x in bioproject_counts['BioProject_Accession'].astype(str) if x not in done],desc='Direct links'),1):
+    try:
+        ids=esearch_bioproject(acc)
+        if not ids:
+            rows.append({'BioProject_Accession':acc,'BioProject_Entrez_ID':None,'PMID':None,'Link_Method':'direct_elink','Link_Confidence':0.0,'Query_Status':'bioproject_not_found'})
+        else:
+            pmids=set()
+            for pid in ids: pmids.update(elink_pubmed(pid))
+            if pmids:
+                for pmid in sorted(pmids): rows.append({'BioProject_Accession':acc,'BioProject_Entrez_ID':'|'.join(ids),'PMID':pmid,'Link_Method':'direct_elink','Link_Confidence':1.0,'Query_Status':'linked'})
+            else:
+                rows.append({'BioProject_Accession':acc,'BioProject_Entrez_ID':'|'.join(ids),'PMID':None,'Link_Method':'direct_elink','Link_Confidence':0.0,'Query_Status':'no_direct_pubmed_link'})
+    except Exception as e:
+        rows.append({'BioProject_Accession':acc,'BioProject_Entrez_ID':None,'PMID':None,'Link_Method':'direct_elink','Link_Confidence':0.0,'Query_Status':f'error:{type(e).__name__}'})
+    if i%CONFIG['checkpoint_every']==0:
+        direct=pd.concat([direct,pd.DataFrame(rows)],ignore_index=True); direct.to_csv(DIRECT_CP,index=False); rows=[]
+if rows: direct=pd.concat([direct,pd.DataFrame(rows)],ignore_index=True)
+direct=direct.drop_duplicates().reset_index(drop=True); direct.to_csv(DIRECT_CP,index=False)
+display(direct['Query_Status'].value_counts(dropna=False).to_frame())
+
+=== CELL 12 (markdown) ===
+## 6. Conservative fallback PubMed search
+
+=== CELL 13 (code) ===
+FALLBACK_CP=PUBLICATION_DIR/'BioProject_PubMed_Fallback_Links_checkpoint.csv'
+if FALLBACK_CP.exists():
+    fallback=pd.read_csv(FALLBACK_CP,dtype='string'); done=set(fallback['BioProject_Accession'].dropna())
+else:
+    fallback=pd.DataFrame(columns=['BioProject_Accession','PMID','Link_Method','Link_Confidence','Search_Query','Query_Status']); done=set()
+linked=set(direct.loc[direct['PMID'].notna(),'BioProject_Accession'].astype(str))
+rows=[]
+projects=[x for x in bioproject_counts['BioProject_Accession'].astype(str) if x not in linked and x not in done]
+if CONFIG['fallback_search_enabled']:
+    for i,acc in enumerate(tqdm(projects,desc='Fallback PubMed search'),1):
+        q=f'"{acc}"[All Fields]'
+        try:
+            d=ncbi_get('esearch',{'db':'pubmed','term':q,'retmode':'json','retmax':CONFIG['fallback_search_max_results'],'sort':'relevance'},retmode='json')
+            pmids=d.get('esearchresult',{}).get('idlist',[])
+            if pmids:
+                for pmid in pmids: rows.append({'BioProject_Accession':acc,'PMID':str(pmid),'Link_Method':'exact_accession_pubmed_search','Link_Confidence':0.75,'Search_Query':q,'Query_Status':'candidate_match'})
+            else:
+                rows.append({'BioProject_Accession':acc,'PMID':None,'Link_Method':'exact_accession_pubmed_search','Link_Confidence':0.0,'Search_Query':q,'Query_Status':'no_match'})
+        except Exception as e:
+            rows.append({'BioProject_Accession':acc,'PMID':None,'Link_Method':'exact_accession_pubmed_search','Link_Confidence':0.0,'Search_Query':q,'Query_Status':f'error:{type(e).__name__}'})
+        if i%CONFIG['checkpoint_every']==0:
+            fallback=pd.concat([fallback,pd.DataFrame(rows)],ignore_index=True); fallback.to_csv(FALLBACK_CP,index=False); rows=[]
+if rows: fallback=pd.concat([fallback,pd.DataFrame(rows)],ignore_index=True)
+fallback=fallback.drop_duplicates().reset_index(drop=True); fallback.to_csv(FALLBACK_CP,index=False)
+display(fallback['Query_Status'].value_counts(dropna=False).to_frame())
+
+=== CELL 14 (markdown) ===
+## 7. Consolidate candidate links
+
+=== CELL 15 (code) ===
+cols=['BioProject_Accession','PMID','Link_Method','Link_Confidence','Query_Status']
+links=pd.concat([direct[cols],fallback[cols]],ignore_index=True)
+links=links.loc[links['PMID'].notna()].copy(); links['PMID']=links['PMID'].astype(str).str.replace(r'\.0$','',regex=True)
+links['Link_Confidence']=pd.to_numeric(links['Link_Confidence'],errors='coerce')
+links=links.sort_values('Link_Confidence',ascending=False).drop_duplicates(['BioProject_Accession','PMID']).reset_index(drop=True)
+pmids=sorted(links['PMID'].unique().tolist())
+print(f'Candidate links: {len(links):,}; unique PMIDs: {len(pmids):,}')
+
+=== CELL 16 (markdown) ===
+## 8. Retrieve and parse PubMed XML
+
+=== CELL 17 (code) ===
+def txt(nodes):
+    vals=[]
+    for n in nodes:
+        v=''.join(n.itertext()) if isinstance(n,etree._Element) else str(n)
+        v=re.sub(r'\s+',' ',v).strip()
+        if v: vals.append(v)
+    return ' '.join(vals)
+
+def parse_article(a):
+    pmid=txt(a.xpath('.//MedlineCitation/PMID')); title=txt(a.xpath('.//Article/ArticleTitle'))
+    parts=[]
+    for n in a.xpath('.//Article/Abstract/AbstractText'):
+        t=txt([n]); lab=n.get('Label'); parts.append(f'{lab}: {t}' if lab and t else t)
+    year=txt(a.xpath('.//Article/Journal/JournalIssue/PubDate/Year'))
+    if not year:
+        md=txt(a.xpath('.//Article/Journal/JournalIssue/PubDate/MedlineDate')); m=re.search(r'(18|19|20)\d{2}',md); year=m.group(0) if m else None
+    authors=[]
+    for au in a.xpath('.//AuthorList/Author'):
+        coll=txt(au.xpath('./CollectiveName'))
+        if coll: authors.append(coll)
+        else:
+            nm=' '.join(x for x in [txt(au.xpath('./LastName')),txt(au.xpath('./Initials'))] if x)
+            if nm: authors.append(nm)
+    doi=pmcid=pii=None
+    for aid in a.xpath('.//PubmedData/ArticleIdList/ArticleId'):
+        typ=(aid.get('IdType') or '').lower(); val=txt([aid])
+        if typ=='doi': doi=val
+        elif typ=='pmc': pmcid=val
+        elif typ=='pii': pii=val
+    return {'PMID':pmid,'PMCID':pmcid,'DOI':doi,'PII':pii,'Title':title,'Abstract':' '.join([p for p in parts if p]),'Journal':txt(a.xpath('.//Article/Journal/Title')),'Publication_Year':year,'Authors':'; '.join(authors),'MeSH_Terms':'; '.join(txt([x]) for x in a.xpath('.//MeshHeading/DescriptorName')),'PubMed_Record_Available':True}
+
+rows=[]
+for start in tqdm(range(0,len(pmids),CONFIG['pubmed_fetch_batch_size']),desc='PubMed batches'):
+    batch=pmids[start:start+CONFIG['pubmed_fetch_batch_size']]
+    raw=ncbi_get('efetch',{'db':'pubmed','id':','.join(batch),'retmode':'xml'})
+    root=etree.fromstring(raw)
+    rows.extend(parse_article(a) for a in root.xpath('.//PubmedArticle'))
+pubmed=pd.DataFrame(rows).drop_duplicates('PMID')
+missing=sorted(set(pmids)-set(pubmed['PMID'].astype(str)))
+if missing: pubmed=pd.concat([pubmed,pd.DataFrame({'PMID':missing,'PubMed_Record_Available':False})],ignore_index=True)
+print(f'PubMed records: {len(pubmed):,}; missing: {len(missing):,}')
+
+=== CELL 18 (markdown) ===
+## 9. PMID-to-PMCID/DOI conversion
+
+=== CELL 19 (code) ===
+IDCONV='https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/'
+rows=[]
+for start in tqdm(range(0,len(pmids),200),desc='ID conversion'):
+    batch=pmids[start:start+200]
+    params={'ids':','.join(batch),'format':'json','tool':CONFIG['tool'],'email':CONFIG['email']}
+    if NCBI_API_KEY: params['api_key']=NCBI_API_KEY
+    try:
+        r=session.get(IDCONV,params=params,timeout=CONFIG['request_timeout_seconds']); r.raise_for_status(); rows.extend(r.json().get('records',[])); time.sleep(delay())
+    except Exception as e:
+        rows.extend({'pmid':x,'status':f'error:{type(e).__name__}'} for x in batch)
+idc=pd.DataFrame(rows)
+if not idc.empty:
+    idc=idc.rename(columns={'pmid':'PMID','pmcid':'PMCID_Converter','doi':'DOI_Converter','status':'ID_Converter_Status'}); idc['PMID']=idc['PMID'].astype('string'); pubmed['PMID']=pubmed['PMID'].astype('string')
+    keep=[c for c in ['PMID','PMCID_Converter','DOI_Converter','ID_Converter_Status'] if c in idc.columns]
+    pubmed=pubmed.merge(idc[keep].drop_duplicates('PMID'),on='PMID',how='left')
+    if 'PMCID_Converter' in pubmed: pubmed['PMCID']=pubmed['PMCID'].fillna(pubmed['PMCID_Converter'])
+    if 'DOI_Converter' in pubmed: pubmed['DOI']=pubmed['DOI'].fillna(pubmed['DOI_Converter'])
+print('PMCID:',pubmed['PMCID'].notna().sum(),'DOI:',pubmed['DOI'].notna().sum())
+
+=== CELL 20 (markdown) ===
+## 10. Retrieve accessible PMC full text
+
+=== CELL 21 (code) ===
+def parse_pmc(raw):
+    root=etree.fromstring(raw); title=txt(root.xpath('.//article-title')); abstract=txt(root.xpath('.//abstract')); sections=[]
+    for sec in root.xpath('.//body//sec'):
+        h=txt(sec.xpath('./title')); ps=[txt([p]) for p in sec.xpath('./p') if txt([p])]
+        if ps: sections.append((h+': ' if h else '')+' '.join(ps))
+    return title,abstract,'\n'.join(sections)
+pmcids=sorted(pubmed.loc[pubmed['PMCID'].notna(),'PMCID'].astype(str).str.upper().unique())
+if CONFIG['max_pmc_articles'] is not None: pmcids=pmcids[:CONFIG['max_pmc_articles']]
+rows=[]
+if CONFIG['retrieve_pmc_full_text']:
+    for pmcid in tqdm(pmcids,desc='PMC full text'):
+        try:
+            raw=ncbi_get('efetch',{'db':'pmc','id':pmcid,'retmode':'xml'}); title,abstract,body=parse_pmc(raw)
+            rows.append({'PMCID':pmcid,'PMC_Title':title,'PMC_Abstract':abstract,'PMC_Body_Text':body,'PMC_Full_Text_Available':bool(body),'PMC_Retrieval_Status':'retrieved'})
+        except Exception as e:
+            rows.append({'PMCID':pmcid,'PMC_Title':None,'PMC_Abstract':None,'PMC_Body_Text':None,'PMC_Full_Text_Available':False,'PMC_Retrieval_Status':f'unavailable_or_error:{type(e).__name__}'})
+pmc=pd.DataFrame(rows)
+if not pmc.empty:
+    pubmed['PMCID']=pubmed['PMCID'].astype('string').str.upper(); pubmed=pubmed.merge(pmc.drop_duplicates('PMCID'),on='PMCID',how='left')
+else: pubmed['PMC_Full_Text_Available']=False
+
+=== CELL 22 (markdown) ===
+## 11. Rule-assisted NLP dictionary
+
+=== CELL 23 (code) ===
+RULES={
+'Clinical_Syndrome':{'bloodstream_infection':[r'\bbloodstream infection(?:s)?\b',r'\bbacter(?:a?e)mia\b'],'sepsis':[r'\bsepsis\b',r'\bseptic shock\b'],'pneumonia':[r'\bpneumonia\b'],'urinary_tract_infection':[r'\burinary tract infection(?:s)?\b',r'\bUTI(?:s)?\b'],'liver_abscess':[r'\bliver abscess(?:es)?\b']},
+'Healthcare_Setting':{'ICU':[r'\bintensive care unit(?:s)?\b',r'\bICU\b'],'NICU':[r'\bneonatal intensive care unit(?:s)?\b',r'\bNICU\b'],'hospital':[r'\bhospital(?:s)?\b'],'community':[r'\bcommunity[- ]acquired\b']},
+'Study_Design':{'outbreak':[r'\boutbreak(?:s)?\b'],'surveillance':[r'\bsurveillance\b'],'retrospective':[r'\bretrospective\b'],'prospective':[r'\bprospective\b'],'cohort':[r'\bcohort\b']},
+'Resistance_Phenotype':{'carbapenem_resistant':[r'\bcarbapenem[- ]resistant\b',r'\bCRKP\b'],'ESBL':[r'\bextended[- ]spectrum beta[- ]lactamase\b',r'\bESBL\b'],'MDR':[r'\bmultidrug[- ]resistant\b',r'\bMDR\b'],'XDR':[r'\bextensively drug[- ]resistant\b',r'\bXDR\b'],'colistin_resistant':[r'\bcolistin[- ]resistant\b'],'hypervirulent':[r'\bhypervirulent\b',r'\bhypermucoviscous\b',r'\bhvKP\b']},
+'One_Health_Context':{'human':[r'\bpatient(?:s)?\b',r'\bhuman(?:s)?\b'],'animal':[r'\banimal(?:s)?\b',r'\bpoultry\b',r'\bchicken(?:s)?\b',r'\bswine\b',r'\bcattle\b'],'food':[r'\bfood(?:s)?\b',r'\bretail meat\b'],'environment':[r'\benvironment(?:al)?\b',r'\bsoil\b',r'\briver\b'],'wastewater':[r'\bwastewater\b',r'\bsewage\b']},
+'Antibiotic':{'imipenem':[r'\bimipenem\b'],'meropenem':[r'\bmeropenem\b'],'ertapenem':[r'\bertapenem\b'],'colistin':[r'\bcolistin\b'],'tigecycline':[r'\btigecycline\b'],'ceftazidime_avibactam':[r'\bceftazidime[- /]avibactam\b'],'amikacin':[r'\bamikacin\b'],'gentamicin':[r'\bgentamicin\b'],'ciprofloxacin':[r'\bciprofloxacin\b']},
+'Resistance_Gene_or_Enzyme':{'KPC':[r'\bKPC[- ]?\d*\b',r'\bblaKPC[- ]?\d*\b'],'NDM':[r'\bNDM[- ]?\d*\b',r'\bblaNDM[- ]?\d*\b'],'OXA_48_like':[r'\bOXA[- ]?48[- ]?like\b',r'\bblaOXA[- ]?48\b'],'VIM':[r'\bVIM[- ]?\d*\b'],'CTX_M':[r'\bCTX[- ]M[- ]?\d*\b'],'mcr':[r'\bmcr[- ]?\d+\b']},
+'AST_Method':{'broth_microdilution':[r'\bbroth microdilution\b'],'disk_diffusion':[r'\bdisk diffusion\b',r'\bdisc diffusion\b'],'Etest':[r'\bE[- ]?test\b'],'VITEK':[r'\bVITEK(?: 2)?\b'],'MIC':[r'\bminimum inhibitory concentration(?:s)?\b',r'\bMIC(?:s)?\b'],'CLSI':[r'\bCLSI\b'],'EUCAST':[r'\bEUCAST\b']}}
+NEG=['no','not','without','absence of','absent','negative for','did not','neither']
+UNC=['possible','possibly','potential','may','might','suggest','suspected','probable','likely']
+COMPILED={c:{v:[re.compile(p,re.I) for p in pats] for v,pats in vals.items()} for c,vals in RULES.items()}
+
+=== CELL 24 (markdown) ===
+## 12. Sentence-level evidence extraction
+
+=== CELL 25 (code) ===
+def sentences(text):
+    if text is None or (isinstance(text,float) and np.isnan(text)): return []
+    text=re.sub(r'\s+',' ',str(text)).strip()
+    return [s.strip() for s in re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])',text) if len(s.strip())>=10]
+
+def extract(pmid,pmcid,source,text):
+    base={'title':0.90,'abstract':0.82,'pmc_full_text':0.72}.get(source,0.60); out=[]
+    for si,s in enumerate(sentences(text),1):
+        for field,vals in COMPILED.items():
+            for value,pats in vals.items():
+                for pat in pats:
+                    for m in pat.finditer(s):
+                        ctx=s[max(0,m.start()-80):min(len(s),m.end()+80)].lower()
+                        neg=any(x in ctx for x in NEG); unc=any(x in ctx for x in UNC); conf=max(0,min(1,base-(0.35 if neg else 0)-(0.15 if unc else 0)))
+                        out.append({'PMID':pmid,'PMCID':pmcid,'Source_Type':source,'Sentence_Index':si,'Field':field,'Normalized_Value':value,'Matched_Text':m.group(0),'Evidence_Sentence':s,'Negated':neg,'Uncertain':unc,'NLP_Confidence':round(conf,3),'Rule_Pattern':pat.pattern,'Validator':None,'Validation_Status':'Pending'})
+    return out
+rows=[]
+for r in tqdm(pubmed.itertuples(index=False),total=len(pubmed),desc='NLP'):
+    pmid=str(r.PMID) if pd.notna(r.PMID) else None; pmcid=str(r.PMCID) if hasattr(r,'PMCID') and pd.notna(r.PMCID) else None
+    rows+=extract(pmid,pmcid,'title',getattr(r,'Title',None)); rows+=extract(pmid,pmcid,'abstract',getattr(r,'Abstract',None)); rows+=extract(pmid,pmcid,'pmc_full_text',getattr(r,'PMC_Body_Text',None) if hasattr(r,'PMC_Body_Text') else None)
+evidence=pd.DataFrame(rows)
+if not evidence.empty:
+    evidence=evidence.drop_duplicates(['PMID','Source_Type','Sentence_Index','Field','Normalized_Value','Matched_Text']).reset_index(drop=True)
+    evidence.insert(0,'Evidence_ID',[f'EVID_{i:09d}' for i in range(1,len(evidence)+1)])
+print(f'Evidence candidates: {len(evidence):,}')
+
+=== CELL 26 (markdown) ===
+## 13. Validate fallback links using article text
+
+=== CELL 27 (code) ===
+for c in ['Title','Abstract','PMC_Body_Text']:
+    if c not in pubmed.columns: pubmed[c]=''
+pubmed['Combined_Search_Text']=pubmed[['Title','Abstract','PMC_Body_Text']].fillna('').astype(str).agg(' '.join,axis=1)
+textmap=pubmed.set_index('PMID')['Combined_Search_Text'].to_dict()
+def validate(r):
+    if r['Link_Method']=='direct_elink': return ('Direct_Entrez_Link',1.0)
+    t=textmap.get(str(r['PMID']),''); acc=str(r['BioProject_Accession'])
+    if re.search(rf'(?<![A-Za-z0-9]){re.escape(acc)}(?![A-Za-z0-9])',t,re.I): return ('Exact_Accession_Found_In_Article',0.90)
+    return ('Fallback_Search_Unverified',0.45)
+links[['Publication_Link_Evidence','Final_Link_Confidence']]=pd.DataFrame(links.apply(validate,axis=1).tolist(),index=links.index)
+
+=== CELL 28 (markdown) ===
+## 14. Map evidence to BioProjects and genomes
+
+=== CELL 29 (code) ===
+bioproject_publications=links.merge(pubmed,on='PMID',how='left',validate='many_to_one')
+if evidence.empty:
+    bioproject_evidence=pd.DataFrame(); genome_evidence=pd.DataFrame(); publication_summary=pd.DataFrame()
+else:
+    bioproject_evidence=links.merge(evidence,on='PMID',how='inner'); bioproject_evidence['Evidence_Scope']='Publication_or_BioProject_level'; bioproject_evidence['Genome_Assignment_Status']='Not_isolate_specific_without_sample_level_validation'
+    genome_map=core[['Genome_ID','Assembly_Accession','BioSample_Accession','BioProject_Accession']].drop_duplicates()
+    genome_evidence=genome_map.merge(bioproject_evidence,on='BioProject_Accession',how='inner'); genome_evidence['Do_Not_Treat_As_Genome_Truth']=True
+    pos=evidence.loc[(~evidence['Negated'])&(evidence['NLP_Confidence']>=CONFIG['minimum_nlp_confidence_export'])]
+    publication_summary=pos.groupby(['PMID','Field'])['Normalized_Value'].apply(lambda x:'; '.join(sorted(set(x.astype(str))))).unstack(fill_value='').reset_index()
+    publication_summary=pubmed[['PMID','PMCID','DOI','Title','Journal','Publication_Year']].merge(publication_summary,on='PMID',how='left')
+print(len(bioproject_publications),len(bioproject_evidence),len(genome_evidence))
+
+=== CELL 30 (markdown) ===
+## 15. Export outputs and validation workbook
+
+=== CELL 31 (code) ===
+from openpyxl import load_workbook
+from openpyxl.styles import Font,PatternFill,Alignment
+from openpyxl.utils import get_column_letter
+
+OUT={
+'bioprojects':PUBLICATION_DIR/'Unique_BioProject_Query_Table.csv','direct':PUBLICATION_DIR/'BioProject_PubMed_Direct_Links.csv','fallback':PUBLICATION_DIR/'BioProject_PubMed_Fallback_Links.csv','links':PUBLICATION_DIR/'BioProject_PubMed_Validated_Candidate_Links.csv','pubmed_csv':PUBLICATION_DIR/'PubMed_Article_Metadata.csv','pubmed_parquet':PUBLICATION_DIR/'PubMed_Article_Metadata.parquet','pmc_parquet':PUBLICATION_DIR/'PMC_Accessible_Full_Text.parquet','evidence_csv':PUBLICATION_DIR/'NLP_Evidence_Ledger.csv','evidence_parquet':PUBLICATION_DIR/'NLP_Evidence_Ledger.parquet','bioproject_evidence':PUBLICATION_DIR/'BioProject_Evidence_Map.parquet','genome_evidence':PUBLICATION_DIR/'Genome_Evidence_Map.parquet','summary_csv':PUBLICATION_DIR/'Publication_NLP_Summary.csv','validation_xlsx':VALIDATION_DIR/'Phase3A_Publication_NLP_Validation.xlsx','run_log':PUBLICATION_DIR/'Phase3A_Run_Log.json'}
+bioproject_counts.to_csv(OUT['bioprojects'],index=False); direct.to_csv(OUT['direct'],index=False); fallback.to_csv(OUT['fallback'],index=False); links.to_csv(OUT['links'],index=False); pubmed.to_csv(OUT['pubmed_csv'],index=False); pubmed.to_parquet(OUT['pubmed_parquet'],index=False)
+cols=[c for c in ['PMID','PMCID','PMC_Title','PMC_Abstract','PMC_Body_Text','PMC_Full_Text_Available','PMC_Retrieval_Status'] if c in pubmed.columns]; pubmed[cols].to_parquet(OUT['pmc_parquet'],index=False)
+(evidence if not evidence.empty else pd.DataFrame()).to_csv(OUT['evidence_csv'],index=False); (evidence if not evidence.empty else pd.DataFrame()).to_parquet(OUT['evidence_parquet'],index=False)
+bioproject_evidence.to_parquet(OUT['bioproject_evidence'],index=False); genome_evidence.to_parquet(OUT['genome_evidence'],index=False); publication_summary.to_csv(OUT['summary_csv'],index=False)
+metrics=pd.DataFrame([('Core genomes',len(core)),('Unique BioProjects queried',len(bioproject_counts)),('Candidate links',len(links)),('Unique PMIDs',len(pmids)),('PubMed records',int(pubmed['PubMed_Record_Available'].fillna(False).sum())),('Articles with PMCID',int(pubmed['PMCID'].notna().sum())),('Accessible PMC full texts',int(pubmed.get('PMC_Full_Text_Available',pd.Series(False,index=pubmed.index)).fillna(False).sum())),('NLP evidence candidates',len(evidence))],columns=['Metric','Value'])
+link_validation=links[['BioProject_Accession','PMID','Link_Method','Publication_Link_Evidence','Final_Link_Confidence']].copy(); link_validation['Validator']=None; link_validation['Validation_Status']='Pending'; link_validation['Validation_Notes']=None
+with pd.ExcelWriter(OUT['validation_xlsx'],engine='openpyxl') as w:
+    metrics.to_excel(w,sheet_name='Summary',index=False); link_validation.to_excel(w,sheet_name='Publication_Links',index=False); bioproject_counts.head(50000).to_excel(w,sheet_name='BioProjects',index=False)
+    if not evidence.empty: evidence.head(200000).to_excel(w,sheet_name='NLP_Evidence',index=False)
+    if not publication_summary.empty: publication_summary.head(50000).to_excel(w,sheet_name='Publication_Summary',index=False)
+wb=load_workbook(OUT['validation_xlsx'])
+for ws in wb.worksheets:
+    ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+    for c in ws[1]: c.fill=PatternFill('solid',fgColor='1F4E78'); c.font=Font(color='FFFFFF',bold=True); c.alignment=Alignment(horizontal='center',wrap_text=True)
+    for col in ws.columns:
+        letter=get_column_letter(col[0].column); ws.column_dimensions[letter].width=min(max([len(str(c.value or '')) for c in list(col)[:250]]+[10])+2,45)
+wb.save(OUT['validation_xlsx'])
+log={'phase':'3A','run_utc':datetime.now(timezone.utc).isoformat(),'api_key_used':bool(NCBI_API_KEY),'input':str(INPUT_CORE),'metrics':{r.Metric:int(r.Value) for r in metrics.itertuples(index=False)},'outputs':{k:str(v) for k,v in OUT.items()}}
+OUT['run_log'].write_text(json.dumps(log,indent=2))
+display(metrics)
+for p in OUT.values(): print(('PASS' if p.exists() else 'FAIL'),p.name,f'{p.stat().st_size/(1024**2):.2f} MB' if p.exists() else '')
+
+=== CELL 32 (markdown) ===
+## 16. Final consistency checks
+
+=== CELL 33 (code) ===
+checks={
+'All candidate links have PMID':links['PMID'].notna().all(),
+'PMIDs unique in article table':~pubmed['PMID'].dropna().duplicated().any(),
+'Direct links confidence 1.0':links.loc[links['Link_Method'].eq('direct_elink'),'Final_Link_Confidence'].eq(1.0).all(),
+'Evidence IDs unique':evidence.empty or ~evidence['Evidence_ID'].duplicated().any(),
+'Genome evidence scope warning':genome_evidence.empty or genome_evidence['Do_Not_Treat_As_Genome_Truth'].eq(True).all(),
+'Run log exists':OUT['run_log'].exists(),
+'Validation workbook exists':OUT['validation_xlsx'].exists()}
+for k,v in checks.items(): print(('PASS' if v else 'FAIL'),k)
+if not all(checks.values()): raise AssertionError('One or more checks failed')
+print('Phase 3A completed successfully.')

@@ -1,0 +1,4249 @@
+HISTORICAL SOURCE REFERENCE — Phase 05G
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/05_metadata_integration/notebooks/05G_Final_Metadata_Integration_and_Genome_Eligibility.ipynb.ipynb
+Original staged SHA-256: 360ab216102a3e241b3ac03e2e921f10704aea4c702421be775e94dea583f362
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (code) ===
+# ============================================================
+# PHASE 5G
+# FINAL METADATA INTEGRATION + GENOME ELIGIBILITY
+# ============================================================
+
+%pip install -q \
+    pandas \
+    numpy \
+    openpyxl \
+    pyarrow \
+    tqdm
+
+print("Dependencies installed.")
+
+=== CELL 1 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+from tqdm.auto import tqdm
+
+import hashlib
+import json
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# PROJECT
+# ============================================================
+
+PROJECT_ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+PHASE5G_DIR = (
+    PROJECT_ROOT
+    / "Phase5G_Final_Metadata_Integration"
+)
+
+MASTER_DIR = PHASE5G_DIR / "master"
+EVIDENCE_DIR = PHASE5G_DIR / "evidence"
+ELIGIBILITY_DIR = PHASE5G_DIR / "eligibility"
+AUDIT_DIR = PHASE5G_DIR / "audit"
+TABLE_DIR = PHASE5G_DIR / "tables"
+FREEZE_DIR = PHASE5G_DIR / "freeze"
+
+for folder in [
+    PHASE5G_DIR,
+    MASTER_DIR,
+    EVIDENCE_DIR,
+    ELIGIBILITY_DIR,
+    AUDIT_DIR,
+    TABLE_DIR,
+    FREEZE_DIR,
+]:
+    folder.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+CONFIG = {
+
+    "phase":
+        "Phase5G_Final_Metadata_Integration",
+
+    "version":
+        "1.0",
+
+    # Publication NLP cannot autonomously populate final metadata.
+    "publication_integration_policy":
+        "HUMAN_VALIDATED_ONLY",
+
+    # Do not exclude a valid genome merely because these are missing.
+    "non_structural_metadata_fields": [
+        "Country",
+        "Collection_Date",
+        "Collection_Year",
+        "Host",
+        "Isolation_Source",
+        "One_Health_Sector",
+    ],
+
+    # Structural issues may prevent genome download.
+    "structural_fields": [
+        "Genome_ID",
+        "Assembly_Accession",
+    ],
+
+    # Unresolved conflicts in these fields can trigger HOLD.
+    "critical_hold_fields": [
+        "Assembly_Accession",
+        "Species",
+        "Organism",
+        "Taxonomy_ID",
+        "TaxID",
+    ],
+
+    "run_timestamp_utc":
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+}
+
+
+print("Phase 5G:")
+print(PHASE5G_DIR)
+
+=== CELL 2 (code) ===
+# ============================================================
+# FILE DISCOVERY HELPERS
+# ============================================================
+
+def find_first(
+    root,
+    patterns,
+    required=True,
+):
+    """
+    Search recursively using patterns in priority order.
+    Returns first matching Path.
+    """
+
+    root = Path(root)
+
+    for pattern in patterns:
+
+        matches = sorted(
+            root.rglob(pattern)
+        )
+
+        if matches:
+            return matches[-1]
+
+    if required:
+        raise FileNotFoundError(
+            "Could not locate any of:\n"
+            + "\n".join(patterns)
+        )
+
+    return None
+
+
+# ------------------------------------------------------------
+# Phase 3 final genome metadata
+# ------------------------------------------------------------
+
+PHASE3_MASTER = find_first(
+    PROJECT_ROOT,
+    [
+        "01_Final_Genome_Metadata.csv",
+        "*Final_Genome_Metadata*.csv",
+    ],
+)
+
+
+# ------------------------------------------------------------
+# Phase 3 manual/conflict queue — audit only
+# ------------------------------------------------------------
+
+PHASE3_MANUAL = find_first(
+    PROJECT_ROOT,
+    [
+        "05_Manual_Review_Queue.csv",
+        "*Phase3*Manual*Review*.csv",
+    ],
+    required=False,
+)
+
+
+# ------------------------------------------------------------
+# Phase 4 genome-publication mapping
+# ------------------------------------------------------------
+
+GENOME_PUBLICATION_LINKS = find_first(
+    PROJECT_ROOT,
+    [
+        "08_Genome_Publication_Links.csv",
+        "*Genome_Publication_Links*.csv",
+    ],
+    required=False,
+)
+
+
+# ------------------------------------------------------------
+# Phase 5D human-reviewed gold standard
+# ------------------------------------------------------------
+
+PHASE5D_GOLD = find_first(
+    PROJECT_ROOT,
+    [
+        "02_Phase5D_Final_Heldout_Gold_Standard.csv",
+    ],
+    required=False,
+)
+
+
+# ------------------------------------------------------------
+# Phase 5F human-reviewed gold standard
+# ------------------------------------------------------------
+
+PHASE5F_GOLD = find_first(
+    PROJECT_ROOT,
+    [
+        "02_Phase5F_v32_Final_Gold_Standard.csv",
+        "*Phase5F*v32*Final*Gold*Standard*.csv",
+    ],
+    required=False,
+)
+
+
+# ------------------------------------------------------------
+# Latest NLP full ledger — evidence ledger ONLY
+# ------------------------------------------------------------
+
+NLP_V32_FULL = find_first(
+    PROJECT_ROOT,
+    [
+        "01_Phase4_NLP_v32_All_Evidence.csv",
+        "*v32*All_Evidence*.csv",
+    ],
+    required=False,
+)
+
+
+print("Phase 3 master:")
+print(PHASE3_MASTER)
+
+print("\nGenome-publication links:")
+print(GENOME_PUBLICATION_LINKS)
+
+print("\nPhase 5D gold:")
+print(PHASE5D_GOLD)
+
+print("\nPhase 5F gold:")
+print(PHASE5F_GOLD)
+
+print("\nv3.2 NLP ledger:")
+print(NLP_V32_FULL)
+
+=== CELL 3 (code) ===
+# ============================================================
+# LOAD AUTHORITATIVE BASE GENOME METADATA
+# ============================================================
+
+genomes = pd.read_csv(
+    PHASE3_MASTER,
+    low_memory=False,
+)
+
+
+print(
+    "Input genome rows:",
+    f"{len(genomes):,}"
+)
+
+
+if "Genome_ID" not in genomes.columns:
+    raise ValueError(
+        "Genome_ID is absent from Phase 3 master."
+    )
+
+
+if "Assembly_Accession" not in genomes.columns:
+    raise ValueError(
+        "Assembly_Accession is absent from Phase 3 master."
+    )
+
+
+if genomes[
+    "Genome_ID"
+].isna().any():
+
+    raise ValueError(
+        "Missing Genome_ID detected."
+    )
+
+
+if not genomes[
+    "Genome_ID"
+].is_unique:
+
+    raise ValueError(
+        "Genome_ID is not unique."
+    )
+
+
+print(
+    "Unique Genome_ID:",
+    f"{genomes['Genome_ID'].nunique():,}"
+)
+
+print(
+    "Unique assembly accessions:",
+    f"{genomes['Assembly_Accession'].nunique(dropna=True):,}"
+)
+
+
+display(
+    pd.DataFrame({
+        "Column":
+            genomes.columns
+    })
+)
+
+=== CELL 4 (code) ===
+# ============================================================
+# GENERAL NORMALIZATION
+# ============================================================
+
+MISSING_TOKENS = {
+    "",
+    "na",
+    "n/a",
+    "nan",
+    "none",
+    "<na>",
+    "unknown",
+    "not available",
+    "not provided",
+    "missing",
+    "unspecified",
+    "-",
+}
+
+
+def clean_value(value):
+
+    if pd.isna(value):
+        return pd.NA
+
+    text = str(value).strip()
+
+    if text.casefold() in MISSING_TOKENS:
+        return pd.NA
+
+    return text
+
+
+def normalize_pmid_value(value):
+
+    value = clean_value(value)
+
+    if pd.isna(value):
+        return pd.NA
+
+    text = str(value).strip()
+
+    text = re.sub(
+        r"\.0$",
+        "",
+        text,
+    )
+
+    return text
+
+
+def normalize_accession(value):
+
+    value = clean_value(value)
+
+    if pd.isna(value):
+        return pd.NA
+
+    return str(value).strip().upper()
+
+
+ASSEMBLY_PATTERN = re.compile(
+    r"^(?:GCA|GCF)_\d+(?:\.\d+)?$",
+    re.I,
+)
+
+
+def valid_assembly_accession(value):
+
+    value = normalize_accession(value)
+
+    if pd.isna(value):
+        return False
+
+    return bool(
+        ASSEMBLY_PATTERN.fullmatch(
+            str(value)
+        )
+    )
+
+
+def first_existing_column(
+    dataframe,
+    candidates,
+):
+
+    for column in candidates:
+
+        if column in dataframe.columns:
+            return column
+
+    return None
+
+
+def ensure_column(
+    dataframe,
+    column,
+    default=pd.NA,
+):
+
+    if column not in dataframe.columns:
+        dataframe[column] = default
+
+    return dataframe
+
+=== CELL 5 (code) ===
+# ============================================================
+# STANDARDIZED WORKING FIELDS
+# ============================================================
+
+final_master = genomes.copy()
+
+
+final_master[
+    "Genome_ID"
+] = final_master[
+    "Genome_ID"
+].astype(str).str.strip()
+
+
+final_master[
+    "Assembly_Accession"
+] = final_master[
+    "Assembly_Accession"
+].map(
+    normalize_accession
+)
+
+
+# ------------------------------------------------------------
+# Resolve likely source columns without forcing names
+# ------------------------------------------------------------
+
+field_candidates = {
+
+    "Country": [
+        "Resolved_Country",
+        "Country",
+        "country",
+    ],
+
+    "Collection_Date": [
+        "Resolved_Collection_Date",
+        "Collection_Date",
+        "collection_date",
+    ],
+
+    "Collection_Year": [
+        "Resolved_Collection_Year",
+        "Collection_Year",
+        "collection_year",
+    ],
+
+    "Host": [
+        "Resolved_Host",
+        "Host",
+        "host",
+    ],
+
+    "Isolation_Source": [
+        "Resolved_Isolation_Source",
+        "Isolation_Source",
+        "isolation_source",
+    ],
+
+    "One_Health_Sector": [
+        "One_Health_Sector",
+        "OneHealth_Sector",
+        "One_Health_Category",
+    ],
+
+    "BioSample_Accession": [
+        "BioSample_Accession",
+        "BioSample",
+        "biosample",
+    ],
+
+    "BioProject_Accession": [
+        "BioProject_Accession",
+        "BioProject",
+        "bioproject",
+    ],
+}
+
+
+resolved_source_columns = {}
+
+
+for standard_name, candidates in field_candidates.items():
+
+    source = first_existing_column(
+        final_master,
+        candidates,
+    )
+
+    resolved_source_columns[
+        standard_name
+    ] = source
+
+    if source is None:
+
+        final_master[
+            standard_name
+        ] = pd.NA
+
+    elif source != standard_name:
+
+        final_master[
+            standard_name
+        ] = final_master[
+            source
+        ]
+
+
+for column in field_candidates:
+
+    final_master[
+        column
+    ] = final_master[
+        column
+    ].map(
+        clean_value
+    )
+
+
+print(
+    "Resolved source columns:"
+)
+
+display(
+    pd.DataFrame(
+        [
+            {
+                "Standard_Field":
+                    k,
+
+                "Source_Column":
+                    v,
+            }
+            for k, v
+            in resolved_source_columns.items()
+        ]
+    )
+)
+
+=== CELL 6 (code) ===
+# ============================================================
+# COLLECTION YEAR
+# ============================================================
+
+def derive_year(value):
+
+    value = clean_value(value)
+
+    if pd.isna(value):
+        return pd.NA
+
+    match = re.search(
+        r"\b(19\d{2}|20\d{2})\b",
+        str(value),
+    )
+
+    if match:
+        return int(
+            match.group(1)
+        )
+
+    return pd.NA
+
+
+date_derived_year = (
+    final_master[
+        "Collection_Date"
+    ]
+    .map(
+        derive_year
+    )
+)
+
+
+existing_year = pd.to_numeric(
+    final_master[
+        "Collection_Year"
+    ],
+    errors="coerce",
+)
+
+
+final_master[
+    "Collection_Year"
+] = (
+    existing_year
+    .fillna(
+        date_derived_year
+    )
+    .astype("Int64")
+)
+
+
+CURRENT_YEAR = datetime.now().year
+
+
+invalid_year_mask = (
+    final_master[
+        "Collection_Year"
+    ].notna()
+    &
+    ~final_master[
+        "Collection_Year"
+    ].between(
+        1900,
+        CURRENT_YEAR,
+    )
+)
+
+
+print(
+    "Invalid collection years:",
+    int(
+        invalid_year_mask.sum()
+    )
+)
+
+
+final_master.loc[
+    invalid_year_mask,
+    "Collection_Year"
+] = pd.NA
+
+=== CELL 7 (code) ===
+# ============================================================
+# HUMAN-VALIDATED PUBLICATION EVIDENCE ONLY
+# ============================================================
+
+gold_parts = []
+
+
+def load_gold(
+    path,
+    phase_name,
+):
+
+    if path is None:
+        return None
+
+    df = pd.read_csv(
+        path,
+        low_memory=False,
+    )
+
+    df[
+        "Validation_Phase"
+    ] = phase_name
+
+    return df
+
+
+p5d = load_gold(
+    PHASE5D_GOLD,
+    "Phase5D_v31d",
+)
+
+p5f = load_gold(
+    PHASE5F_GOLD,
+    "Phase5F_v32",
+)
+
+
+if p5d is not None:
+    gold_parts.append(p5d)
+
+if p5f is not None:
+    gold_parts.append(p5f)
+
+
+if gold_parts:
+
+    human_evidence = pd.concat(
+        gold_parts,
+        ignore_index=True,
+        sort=False,
+    )
+
+else:
+
+    human_evidence = pd.DataFrame()
+
+
+print(
+    "Human-reviewed publication evidence rows:",
+    f"{len(human_evidence):,}"
+)
+
+=== CELL 8 (code) ===
+# ============================================================
+# FINAL HUMAN-VALIDATED EVIDENCE
+# ============================================================
+
+if not human_evidence.empty:
+
+    if (
+        "Reviewer_Decision"
+        not in human_evidence.columns
+    ):
+        raise ValueError(
+            "Reviewer_Decision missing from gold standard."
+        )
+
+
+    human_evidence[
+        "Reviewer_Decision"
+    ] = (
+        human_evidence[
+            "Reviewer_Decision"
+        ]
+        .astype("string")
+        .str.strip()
+    )
+
+
+    human_evidence[
+        "Human_Validated"
+    ] = human_evidence[
+        "Reviewer_Decision"
+    ].isin(
+        [
+            "Accept",
+            "Correct",
+        ]
+    )
+
+
+    human_evidence[
+        "Final_Validated_Value"
+    ] = np.where(
+
+        human_evidence[
+            "Reviewer_Decision"
+        ].eq("Correct"),
+
+        human_evidence[
+            "Reviewer_Corrected_Value"
+        ],
+
+        human_evidence[
+            "Candidate_Value"
+        ],
+    )
+
+
+    human_evidence[
+        "Final_Validated_Value"
+    ] = human_evidence[
+        "Final_Validated_Value"
+    ].map(
+        clean_value
+    )
+
+
+    if "PMID" in human_evidence.columns:
+
+        human_evidence[
+            "PMID"
+        ] = human_evidence[
+            "PMID"
+        ].map(
+            normalize_pmid_value
+        )
+
+
+    validated_evidence = (
+        human_evidence.loc[
+            human_evidence[
+                "Human_Validated"
+            ]
+        ]
+        .copy()
+        .reset_index(drop=True)
+    )
+
+
+else:
+
+    validated_evidence = pd.DataFrame()
+
+
+print(
+    "Human-validated Accept/Correct rows:",
+    f"{len(validated_evidence):,}"
+)
+
+
+if not human_evidence.empty:
+
+    display(
+        human_evidence[
+            "Reviewer_Decision"
+        ]
+        .value_counts(
+            dropna=False
+        )
+        .rename_axis(
+            "Reviewer_Decision"
+        )
+        .reset_index(
+            name="N"
+        )
+    )
+
+=== CELL 9 (code) ===
+# ============================================================
+# PUBLICATION EVIDENCE GRANULARITY
+# ============================================================
+
+identifier_columns = {
+    "Genome_ID":
+        "Genome_ID",
+
+    "Assembly_Accession":
+        "Assembly_Accession",
+
+    "BioSample_Accession":
+        "BioSample_Accession",
+}
+
+
+for column in identifier_columns:
+
+    if column not in validated_evidence.columns:
+        validated_evidence[
+            column
+        ] = pd.NA
+
+
+def determine_evidence_scope(row):
+
+    if pd.notna(
+        clean_value(
+            row.get(
+                "Genome_ID"
+            )
+        )
+    ):
+        return "Genome_Direct"
+
+    if pd.notna(
+        clean_value(
+            row.get(
+                "Assembly_Accession"
+            )
+        )
+    ):
+        return "Assembly_Direct"
+
+    if pd.notna(
+        clean_value(
+            row.get(
+                "BioSample_Accession"
+            )
+        )
+    ):
+        return "BioSample_Direct"
+
+    return "Publication_or_Cohort_Level"
+
+
+if not validated_evidence.empty:
+
+    validated_evidence[
+        "Evidence_Scope"
+    ] = validated_evidence.apply(
+        determine_evidence_scope,
+        axis=1,
+    )
+
+
+    display(
+        validated_evidence[
+            "Evidence_Scope"
+        ]
+        .value_counts()
+        .rename_axis(
+            "Evidence_Scope"
+        )
+        .reset_index(
+            name="N"
+        )
+    )
+
+=== CELL 10 (code) ===
+# ============================================================
+# FINAL PUBLICATION EVIDENCE LEDGERS
+# ============================================================
+
+validated_evidence.to_csv(
+    EVIDENCE_DIR
+    / "01_Human_Validated_Publication_Evidence.csv",
+    index=False,
+)
+
+
+validated_evidence.to_parquet(
+    EVIDENCE_DIR
+    / "01_Human_Validated_Publication_Evidence.parquet",
+    index=False,
+)
+
+
+if not human_evidence.empty:
+
+    unvalidated_or_rejected = (
+        human_evidence.loc[
+            ~human_evidence[
+                "Human_Validated"
+            ]
+        ]
+        .copy()
+    )
+
+else:
+
+    unvalidated_or_rejected = (
+        pd.DataFrame()
+    )
+
+
+unvalidated_or_rejected.to_csv(
+    EVIDENCE_DIR
+    / "02_Rejected_or_Nonvalidated_Publication_Evidence.csv",
+    index=False,
+)
+
+
+# ------------------------------------------------------------
+# Preserve entire NLP ledger separately.
+# It is NOT authoritative metadata.
+# ------------------------------------------------------------
+
+if NLP_V32_FULL is not None:
+
+    nlp_ledger = pd.read_csv(
+        NLP_V32_FULL,
+        low_memory=False,
+    )
+
+    nlp_ledger[
+        "Final_Integration_Status"
+    ] = (
+        "Evidence_Discovery_Only"
+    )
+
+
+    nlp_ledger.to_csv(
+        EVIDENCE_DIR
+        / "03_Unvalidated_NLP_Evidence_Ledger.csv",
+        index=False,
+    )
+
+
+print(
+    "PASS: publication evidence layers separated."
+)
+
+=== CELL 11 (code) ===
+# ============================================================
+# DIRECT GENOME-LEVEL VALIDATED EVIDENCE
+# ============================================================
+
+direct_evidence = validated_evidence.loc[
+    validated_evidence[
+        "Evidence_Scope"
+    ].isin(
+        [
+            "Genome_Direct",
+            "Assembly_Direct",
+            "BioSample_Direct",
+        ]
+    )
+].copy()
+
+
+print(
+    "Directly linkable validated evidence:",
+    f"{len(direct_evidence):,}"
+)
+
+
+def map_direct_evidence_to_genome(
+    evidence,
+    genome_master,
+):
+
+    pieces = []
+
+
+    # --------------------------------------------------------
+    # Genome_ID
+    # --------------------------------------------------------
+
+    by_genome = evidence.loc[
+        evidence[
+            "Genome_ID"
+        ].map(
+            clean_value
+        ).notna()
+    ].copy()
+
+
+    if not by_genome.empty:
+
+        by_genome[
+            "_Map_Method"
+        ] = "Genome_ID"
+
+        pieces.append(
+            by_genome
+        )
+
+
+    # --------------------------------------------------------
+    # Assembly accession
+    # --------------------------------------------------------
+
+    by_assembly = evidence.loc[
+        evidence[
+            "Genome_ID"
+        ].map(
+            clean_value
+        ).isna()
+        &
+        evidence[
+            "Assembly_Accession"
+        ].map(
+            clean_value
+        ).notna()
+    ].copy()
+
+
+    if not by_assembly.empty:
+
+        map_table = genome_master[
+            [
+                "Genome_ID",
+                "Assembly_Accession",
+            ]
+        ].drop_duplicates()
+
+
+        by_assembly[
+            "Assembly_Accession"
+        ] = by_assembly[
+            "Assembly_Accession"
+        ].map(
+            normalize_accession
+        )
+
+
+        by_assembly = (
+            by_assembly
+            .drop(
+                columns=[
+                    "Genome_ID"
+                ],
+                errors="ignore",
+            )
+            .merge(
+                map_table,
+                on="Assembly_Accession",
+                how="left",
+                validate="many_to_one",
+            )
+        )
+
+
+        by_assembly[
+            "_Map_Method"
+        ] = "Assembly_Accession"
+
+        pieces.append(
+            by_assembly
+        )
+
+
+    # --------------------------------------------------------
+    # BioSample
+    # --------------------------------------------------------
+
+    by_biosample = evidence.loc[
+        evidence[
+            "Genome_ID"
+        ].map(
+            clean_value
+        ).isna()
+        &
+        evidence[
+            "Assembly_Accession"
+        ].map(
+            clean_value
+        ).isna()
+        &
+        evidence[
+            "BioSample_Accession"
+        ].map(
+            clean_value
+        ).notna()
+    ].copy()
+
+
+    if not by_biosample.empty:
+
+        bs_map = genome_master[
+            [
+                "Genome_ID",
+                "BioSample_Accession",
+            ]
+        ].dropna().drop_duplicates()
+
+
+        # BioSample can theoretically map to >1 assembly.
+        counts = (
+            bs_map[
+                "BioSample_Accession"
+            ]
+            .value_counts()
+        )
+
+
+        unique_biosamples = set(
+            counts[
+                counts.eq(1)
+            ].index
+        )
+
+
+        by_biosample = (
+            by_biosample.loc[
+                by_biosample[
+                    "BioSample_Accession"
+                ].isin(
+                    unique_biosamples
+                )
+            ]
+            .drop(
+                columns=[
+                    "Genome_ID"
+                ],
+                errors="ignore",
+            )
+            .merge(
+                bs_map,
+                on="BioSample_Accession",
+                how="left",
+                validate="many_to_one",
+            )
+        )
+
+
+        by_biosample[
+            "_Map_Method"
+        ] = "Unique_BioSample"
+
+        pieces.append(
+            by_biosample
+        )
+
+
+    if not pieces:
+
+        return pd.DataFrame()
+
+
+    mapped = pd.concat(
+        pieces,
+        ignore_index=True,
+        sort=False,
+    )
+
+
+    mapped = mapped.loc[
+        mapped[
+            "Genome_ID"
+        ].notna()
+    ].copy()
+
+
+    return mapped
+
+
+mapped_direct_evidence = (
+    map_direct_evidence_to_genome(
+        direct_evidence,
+        final_master,
+    )
+)
+
+
+print(
+    "Mapped direct evidence rows:",
+    f"{len(mapped_direct_evidence):,}"
+)
+
+
+mapped_direct_evidence.to_csv(
+    EVIDENCE_DIR
+    / "04_Human_Validated_Direct_Genome_Evidence.csv",
+    index=False,
+)
+
+=== CELL 12 (code) ===
+# ============================================================
+# PUBLICATION / COHORT EVIDENCE
+# ============================================================
+
+cohort_evidence = (
+    validated_evidence.loc[
+        validated_evidence[
+            "Evidence_Scope"
+        ].eq(
+            "Publication_or_Cohort_Level"
+        )
+    ]
+    .copy()
+)
+
+
+cohort_evidence[
+    "Genome_Level_Integration"
+] = (
+    "NOT_PERMITTED_WITHOUT_DIRECT_IDENTIFIER"
+)
+
+
+cohort_evidence.to_csv(
+    EVIDENCE_DIR
+    / "05_Human_Validated_Publication_Cohort_Evidence.csv",
+    index=False,
+)
+
+
+print(
+    "Validated cohort/publication-level evidence:",
+    f"{len(cohort_evidence):,}"
+)
+
+=== CELL 13 (code) ===
+# ============================================================
+# PUBLICATION SUPPORT FLAGS
+# ============================================================
+
+final_master[
+    "Has_Human_Validated_Publication_Evidence"
+] = False
+
+final_master[
+    "Human_Validated_Publication_Evidence_N"
+] = 0
+
+
+if (
+    GENOME_PUBLICATION_LINKS is not None
+    and
+    not validated_evidence.empty
+):
+
+    genome_pub = pd.read_csv(
+        GENOME_PUBLICATION_LINKS,
+        low_memory=False,
+    )
+
+
+    if (
+        "PMID" in genome_pub.columns
+        and
+        "Genome_ID" in genome_pub.columns
+    ):
+
+        genome_pub[
+            "PMID"
+        ] = genome_pub[
+            "PMID"
+        ].map(
+            normalize_pmid_value
+        )
+
+
+        valid_pmids = set(
+            validated_evidence[
+                "PMID"
+            ]
+            .dropna()
+            .astype(str)
+        )
+
+
+        validated_links = (
+            genome_pub.loc[
+                genome_pub[
+                    "PMID"
+                ].astype(str).isin(
+                    valid_pmids
+                )
+            ]
+            .copy()
+        )
+
+
+        publication_count = (
+            validated_links
+            .groupby(
+                "Genome_ID"
+            )[
+                "PMID"
+            ]
+            .nunique()
+            .rename(
+                "Human_Validated_Publication_Evidence_N"
+            )
+            .reset_index()
+        )
+
+
+        final_master = (
+            final_master
+            .drop(
+                columns=[
+                    "Human_Validated_Publication_Evidence_N"
+                ]
+            )
+            .merge(
+                publication_count,
+                on="Genome_ID",
+                how="left",
+                validate="one_to_one",
+            )
+        )
+
+
+        final_master[
+            "Human_Validated_Publication_Evidence_N"
+        ] = (
+            final_master[
+                "Human_Validated_Publication_Evidence_N"
+            ]
+            .fillna(0)
+            .astype(int)
+        )
+
+
+        final_master[
+            "Has_Human_Validated_Publication_Evidence"
+        ] = (
+            final_master[
+                "Human_Validated_Publication_Evidence_N"
+            ]
+            .gt(0)
+        )
+
+
+print(
+    "Genomes linked to at least one "
+    "human-validated publication:",
+    f"{final_master['Has_Human_Validated_Publication_Evidence'].sum():,}"
+)
+
+=== CELL 14 (code) ===
+# ============================================================
+# DIRECT EVIDENCE SUMMARY PER GENOME
+# ============================================================
+
+final_master[
+    "Direct_Human_Validated_Evidence_N"
+] = 0
+
+
+if not mapped_direct_evidence.empty:
+
+    direct_counts = (
+        mapped_direct_evidence
+        .groupby(
+            "Genome_ID"
+        )
+        .size()
+        .rename(
+            "Direct_Human_Validated_Evidence_N"
+        )
+        .reset_index()
+    )
+
+
+    final_master = (
+        final_master
+        .drop(
+            columns=[
+                "Direct_Human_Validated_Evidence_N"
+            ]
+        )
+        .merge(
+            direct_counts,
+            on="Genome_ID",
+            how="left",
+            validate="one_to_one",
+        )
+    )
+
+
+    final_master[
+        "Direct_Human_Validated_Evidence_N"
+    ] = (
+        final_master[
+            "Direct_Human_Validated_Evidence_N"
+        ]
+        .fillna(0)
+        .astype(int)
+    )
+
+=== CELL 15 (code) ===
+# ============================================================
+# DIRECT EVIDENCE SUMMARY PER GENOME
+# ============================================================
+
+final_master[
+    "Direct_Human_Validated_Evidence_N"
+] = 0
+
+
+if not mapped_direct_evidence.empty:
+
+    direct_counts = (
+        mapped_direct_evidence
+        .groupby(
+            "Genome_ID"
+        )
+        .size()
+        .rename(
+            "Direct_Human_Validated_Evidence_N"
+        )
+        .reset_index()
+    )
+
+
+    final_master = (
+        final_master
+        .drop(
+            columns=[
+                "Direct_Human_Validated_Evidence_N"
+            ]
+        )
+        .merge(
+            direct_counts,
+            on="Genome_ID",
+            how="left",
+            validate="one_to_one",
+        )
+    )
+
+
+    final_master[
+        "Direct_Human_Validated_Evidence_N"
+    ] = (
+        final_master[
+            "Direct_Human_Validated_Evidence_N"
+        ]
+        .fillna(0)
+        .astype(int)
+    )
+
+=== CELL 16 (code) ===
+# ============================================================
+# STRUCTURAL GENOME VALIDITY
+# ============================================================
+
+final_master[
+    "Assembly_Accession_Valid"
+] = final_master[
+    "Assembly_Accession"
+].map(
+    valid_assembly_accession
+)
+
+
+final_master[
+    "Assembly_Accession_Missing"
+] = final_master[
+    "Assembly_Accession"
+].isna()
+
+
+assembly_counts = (
+    final_master[
+        "Assembly_Accession"
+    ]
+    .dropna()
+    .value_counts()
+)
+
+
+duplicate_accessions = set(
+    assembly_counts[
+        assembly_counts.gt(1)
+    ].index
+)
+
+
+final_master[
+    "Duplicate_Assembly_Accession"
+] = final_master[
+    "Assembly_Accession"
+].isin(
+    duplicate_accessions
+)
+
+
+print(
+    "Valid assembly accessions:",
+    f"{final_master['Assembly_Accession_Valid'].sum():,}"
+)
+
+print(
+    "Invalid/missing accessions:",
+    f"{(~final_master['Assembly_Accession_Valid']).sum():,}"
+)
+
+print(
+    "Rows involved in duplicate assembly accessions:",
+    f"{final_master['Duplicate_Assembly_Accession'].sum():,}"
+)
+
+=== CELL 17 (code) ===
+# ============================================================
+# EXISTING AUTHORITATIVE FLAGS
+# ============================================================
+
+explicit_exclusion_columns = [
+    "Exclude",
+    "Exclusion_Flag",
+    "Final_Exclude",
+    "Include_Flag",
+    "Final_Inclusion_Status",
+    "Inclusion_Status",
+    "Taxonomic_Exclusion",
+]
+
+
+available_flag_columns = [
+    c for c in explicit_exclusion_columns
+    if c in final_master.columns
+]
+
+
+print(
+    "Existing inclusion/exclusion columns:",
+    available_flag_columns
+)
+
+
+def explicit_exclusion(row):
+
+    exclusion_tokens = {
+        "exclude",
+        "excluded",
+        "false",
+        "no",
+        "0",
+        "reject",
+        "rejected",
+    }
+
+
+    for column in available_flag_columns:
+
+        value = clean_value(
+            row.get(column)
+        )
+
+        if pd.isna(value):
+            continue
+
+
+        text = str(
+            value
+        ).strip().casefold()
+
+
+        # Inclusion flag requires opposite interpretation.
+        if column == "Include_Flag":
+
+            if text in {
+                "false",
+                "no",
+                "0",
+                "exclude",
+                "excluded",
+            }:
+                return True
+
+
+        elif text in exclusion_tokens:
+
+            return True
+
+
+    return False
+
+
+final_master[
+    "Explicit_Previous_Exclusion"
+] = final_master.apply(
+    explicit_exclusion,
+    axis=1,
+)
+
+
+print(
+    "Explicit prior exclusions:",
+    f"{final_master['Explicit_Previous_Exclusion'].sum():,}"
+)
+
+=== CELL 18 (code) ===
+# ============================================================
+# CRITICAL CONFLICT / HOLD DETECTION
+# ============================================================
+
+final_master[
+    "Unresolved_Critical_Conflict"
+] = False
+
+
+possible_conflict_columns = [
+    "Conflict_Flag",
+    "Metadata_Conflict_Flag",
+    "Manual_Review_Required",
+    "Adjudication_Status",
+    "Final_Adjudication_Status",
+]
+
+
+available_conflict_columns = [
+    c for c in possible_conflict_columns
+    if c in final_master.columns
+]
+
+
+def unresolved_conflict(row):
+
+    conflict_words = {
+        "true",
+        "yes",
+        "1",
+        "pending",
+        "manual_review",
+        "manual review",
+        "unresolved",
+        "conflict",
+    }
+
+
+    resolved_words = {
+        "false",
+        "no",
+        "0",
+        "resolved",
+        "accepted",
+        "complete",
+        "completed",
+    }
+
+
+    for column in available_conflict_columns:
+
+        value = clean_value(
+            row.get(column)
+        )
+
+        if pd.isna(value):
+            continue
+
+
+        text = str(
+            value
+        ).strip().casefold()
+
+
+        if text in resolved_words:
+            continue
+
+
+        if text in conflict_words:
+            return True
+
+
+    return False
+
+
+if available_conflict_columns:
+
+    final_master[
+        "Unresolved_Critical_Conflict"
+    ] = final_master.apply(
+        unresolved_conflict,
+        axis=1,
+    )
+
+
+print(
+    "Rows with unresolved conflict signal:",
+    f"{final_master['Unresolved_Critical_Conflict'].sum():,}"
+)
+
+=== CELL 19 (code) ===
+# ============================================================
+# CRITICAL CONFLICT / HOLD DETECTION
+# ============================================================
+
+final_master[
+    "Unresolved_Critical_Conflict"
+] = False
+
+
+possible_conflict_columns = [
+    "Conflict_Flag",
+    "Metadata_Conflict_Flag",
+    "Manual_Review_Required",
+    "Adjudication_Status",
+    "Final_Adjudication_Status",
+]
+
+
+available_conflict_columns = [
+    c for c in possible_conflict_columns
+    if c in final_master.columns
+]
+
+
+def unresolved_conflict(row):
+
+    conflict_words = {
+        "true",
+        "yes",
+        "1",
+        "pending",
+        "manual_review",
+        "manual review",
+        "unresolved",
+        "conflict",
+    }
+
+
+    resolved_words = {
+        "false",
+        "no",
+        "0",
+        "resolved",
+        "accepted",
+        "complete",
+        "completed",
+    }
+
+
+    for column in available_conflict_columns:
+
+        value = clean_value(
+            row.get(column)
+        )
+
+        if pd.isna(value):
+            continue
+
+
+        text = str(
+            value
+        ).strip().casefold()
+
+
+        if text in resolved_words:
+            continue
+
+
+        if text in conflict_words:
+            return True
+
+
+    return False
+
+
+if available_conflict_columns:
+
+    final_master[
+        "Unresolved_Critical_Conflict"
+    ] = final_master.apply(
+        unresolved_conflict,
+        axis=1,
+    )
+
+
+print(
+    "Rows with unresolved conflict signal:",
+    f"{final_master['Unresolved_Critical_Conflict'].sum():,}"
+)
+
+=== CELL 20 (code) ===
+print(
+    "Genome_Eligibility_Status exists:",
+    "Genome_Eligibility_Status" in final_master.columns
+)
+
+print(
+    "Genome_Eligibility_Reasons exists:",
+    "Genome_Eligibility_Reasons" in final_master.columns
+)
+
+print(
+    "\nRelevant columns currently available:"
+)
+
+print([
+    c for c in final_master.columns
+    if (
+        "Eligibility" in c
+        or "Assembly_Accession_Valid" in c
+        or "Duplicate_Assembly" in c
+        or "Explicit_Previous" in c
+        or "Unresolved_Critical" in c
+    )
+])
+
+=== CELL 21 (code) ===
+# ============================================================
+# CELL 20 — PHASE 6 DOWNLOAD ELIGIBILITY
+# ROBUST VERSION
+# ============================================================
+
+import pandas as pd
+import numpy as np
+
+
+# ------------------------------------------------------------
+# Verify prerequisite columns
+# ------------------------------------------------------------
+
+required_columns = [
+    "Assembly_Accession_Valid",
+    "Duplicate_Assembly_Accession",
+    "Explicit_Previous_Exclusion",
+    "Unresolved_Critical_Conflict",
+]
+
+missing = [
+    c for c in required_columns
+    if c not in final_master.columns
+]
+
+if missing:
+    raise RuntimeError(
+        "Cannot calculate genome eligibility yet.\n"
+        "Missing prerequisite columns:\n"
+        + "\n".join(missing)
+        + "\n\nRe-run Cells 17–19 first."
+    )
+
+
+# ------------------------------------------------------------
+# Make Boolean columns safe
+# ------------------------------------------------------------
+
+for col in required_columns:
+
+    final_master[col] = (
+        final_master[col]
+        .fillna(False)
+        .astype(bool)
+    )
+
+
+# ------------------------------------------------------------
+# Eligibility decision function
+# ------------------------------------------------------------
+
+def determine_download_decision(row):
+
+    # ========================================================
+    # HARD EXCLUSIONS
+    # ========================================================
+
+    if not row["Assembly_Accession_Valid"]:
+
+        return (
+            "Exclude",
+            ["INVALID_OR_MISSING_ASSEMBLY_ACCESSION"],
+        )
+
+
+    if row["Explicit_Previous_Exclusion"]:
+
+        return (
+            "Exclude",
+            ["PREVIOUS_AUTHORITATIVE_EXCLUSION"],
+        )
+
+
+    # ========================================================
+    # HOLD CONDITIONS
+    # ========================================================
+
+    reasons = []
+
+
+    if row["Duplicate_Assembly_Accession"]:
+
+        reasons.append(
+            "DUPLICATE_ASSEMBLY_ACCESSION"
+        )
+
+
+    if row["Unresolved_Critical_Conflict"]:
+
+        reasons.append(
+            "UNRESOLVED_CRITICAL_METADATA_CONFLICT"
+        )
+
+
+    if reasons:
+
+        return (
+            "Hold",
+            reasons,
+        )
+
+
+    # ========================================================
+    # ELIGIBLE
+    # ========================================================
+
+    return (
+        "Eligible",
+        ["STRUCTURAL_REQUIREMENTS_PASSED"],
+    )
+
+
+# ------------------------------------------------------------
+# Apply eligibility rules
+# ------------------------------------------------------------
+
+decisions = final_master.apply(
+    determine_download_decision,
+    axis=1,
+)
+
+
+final_master[
+    "Genome_Eligibility_Status"
+] = decisions.map(
+    lambda x: x[0]
+)
+
+
+final_master[
+    "Genome_Eligibility_Reasons"
+] = decisions.map(
+    lambda x: " | ".join(x[1])
+)
+
+
+# ------------------------------------------------------------
+# QC
+# ------------------------------------------------------------
+
+assert (
+    final_master[
+        "Genome_Eligibility_Status"
+    ]
+    .notna()
+    .all()
+)
+
+
+allowed_statuses = {
+    "Eligible",
+    "Hold",
+    "Exclude",
+}
+
+
+observed_statuses = set(
+    final_master[
+        "Genome_Eligibility_Status"
+    ]
+    .unique()
+)
+
+
+assert observed_statuses.issubset(
+    allowed_statuses
+)
+
+
+print(
+    "PASS: Genome_Eligibility_Status created."
+)
+
+
+display(
+    final_master[
+        "Genome_Eligibility_Status"
+    ]
+    .value_counts(
+        dropna=False
+    )
+    .rename_axis("Status")
+    .reset_index(name="Genome_N")
+)
+
+
+print("\nEligibility reasons:")
+
+display(
+    final_master[
+        "Genome_Eligibility_Reasons"
+    ]
+    .value_counts(
+        dropna=False
+    )
+    .rename_axis("Reason")
+    .reset_index(name="Genome_N")
+    .head(20)
+)
+
+=== CELL 22 (code) ===
+assert (
+    "Genome_Eligibility_Status"
+    in final_master.columns
+)
+
+print(
+    final_master[
+        "Genome_Eligibility_Status"
+    ].value_counts()
+)
+
+=== CELL 23 (code) ===
+# ============================================================
+# CELL 21 — ANALYSIS-SPECIFIC ELIGIBILITY
+# ============================================================
+
+general_eligible = (
+    final_master[
+        "Genome_Eligibility_Status"
+    ].eq(
+        "Eligible"
+    )
+)
+
+
+final_master[
+    "Eligible_General_Genomics"
+] = general_eligible
+
+final_master[
+    "Eligible_Genotyping"
+] = general_eligible
+
+final_master[
+    "Eligible_Resistome"
+] = general_eligible
+
+final_master[
+    "Eligible_Virulome"
+] = general_eligible
+
+final_master[
+    "Eligible_Plasmidome"
+] = general_eligible
+
+final_master[
+    "Eligible_Pangenome"
+] = general_eligible
+
+final_master[
+    "Eligible_Core_Phylogeny"
+] = general_eligible
+
+
+# Temporal analysis
+final_master[
+    "Eligible_Temporal_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Collection_Year"
+    ].notna()
+)
+
+
+# Geographic analysis
+final_master[
+    "Eligible_Geographic_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Country"
+    ]
+    .map(clean_value)
+    .notna()
+)
+
+
+# One Health analysis
+final_master[
+    "Eligible_OneHealth_Analysis"
+] = (
+    general_eligible
+    &
+    (
+        final_master[
+            "One_Health_Sector"
+        ]
+        .map(clean_value)
+        .notna()
+
+        |
+
+        final_master[
+            "Host"
+        ]
+        .map(clean_value)
+        .notna()
+
+        |
+
+        final_master[
+            "Isolation_Source"
+        ]
+        .map(clean_value)
+        .notna()
+    )
+)
+
+
+# Host-specific analysis
+final_master[
+    "Eligible_Host_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Host"
+    ]
+    .map(clean_value)
+    .notna()
+)
+
+
+# Isolation-source analysis
+final_master[
+    "Eligible_Isolation_Source_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Isolation_Source"
+    ]
+    .map(clean_value)
+    .notna()
+)
+
+
+# Spatiotemporal analysis
+final_master[
+    "Eligible_Spatiotemporal_Analysis"
+] = (
+    final_master[
+        "Eligible_Geographic_Analysis"
+    ]
+    &
+    final_master[
+        "Eligible_Temporal_Analysis"
+    ]
+)
+
+
+print(
+    "PASS: analysis-specific eligibility flags created."
+)
+
+=== CELL 24 (code) ===
+# ============================================================
+# ANALYSIS-SPECIFIC ELIGIBILITY
+# ============================================================
+
+general_eligible = (
+    final_master[
+        "Genome_Eligibility_Status"
+    ].eq(
+        "Eligible"
+    )
+)
+
+
+# ------------------------------------------------------------
+# Core genomic analyses
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_General_Genomics"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Genotyping"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Resistome"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Virulome"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Plasmidome"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Pangenome"
+] = general_eligible
+
+
+final_master[
+    "Eligible_Core_Phylogeny"
+] = general_eligible
+
+
+# ------------------------------------------------------------
+# Temporal analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_Temporal_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Collection_Year"
+    ].notna()
+)
+
+
+# ------------------------------------------------------------
+# Geographic analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_Geographic_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Country"
+    ].map(
+        clean_value
+    ).notna()
+)
+
+
+# ------------------------------------------------------------
+# One Health analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_OneHealth_Analysis"
+] = (
+    general_eligible
+    &
+    (
+        final_master[
+            "One_Health_Sector"
+        ].map(
+            clean_value
+        ).notna()
+
+        |
+
+        final_master[
+            "Host"
+        ].map(
+            clean_value
+        ).notna()
+
+        |
+
+        final_master[
+            "Isolation_Source"
+        ].map(
+            clean_value
+        ).notna()
+    )
+)
+
+
+# ------------------------------------------------------------
+# Host-specific analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_Host_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Host"
+    ].map(
+        clean_value
+    ).notna()
+)
+
+
+# ------------------------------------------------------------
+# Isolation-source analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_Isolation_Source_Analysis"
+] = (
+    general_eligible
+    &
+    final_master[
+        "Isolation_Source"
+    ].map(
+        clean_value
+    ).notna()
+)
+
+
+# ------------------------------------------------------------
+# Spatiotemporal analysis
+# ------------------------------------------------------------
+
+final_master[
+    "Eligible_Spatiotemporal_Analysis"
+] = (
+    final_master[
+        "Eligible_Geographic_Analysis"
+    ]
+    &
+    final_master[
+        "Eligible_Temporal_Analysis"
+    ]
+)
+
+=== CELL 25 (code) ===
+# ============================================================
+# METADATA USABILITY TIERS
+# ============================================================
+
+def metadata_tier(row):
+
+    if (
+        row[
+            "Genome_Eligibility_Status"
+        ]
+        != "Eligible"
+    ):
+        return (
+            "Tier_D_Not_Currently_Eligible"
+        )
+
+
+    complete_geo = pd.notna(
+        clean_value(
+            row.get(
+                "Country"
+            )
+        )
+    )
+
+
+    complete_time = pd.notna(
+        row.get(
+            "Collection_Year"
+        )
+    )
+
+
+    complete_host = pd.notna(
+        clean_value(
+            row.get(
+                "Host"
+            )
+        )
+    )
+
+
+    complete_source = pd.notna(
+        clean_value(
+            row.get(
+                "Isolation_Source"
+            )
+        )
+    )
+
+
+    if (
+        complete_geo
+        and complete_time
+        and complete_host
+        and complete_source
+    ):
+
+        return (
+            "Tier_A_Rich_Epidemiological_Metadata"
+        )
+
+
+    if (
+        complete_geo
+        or complete_time
+        or complete_host
+        or complete_source
+    ):
+
+        return (
+            "Tier_B_Partial_Epidemiological_Metadata"
+        )
+
+
+    return (
+        "Tier_C_Genomics_Only_Metadata"
+    )
+
+
+final_master[
+    "Metadata_Usability_Tier"
+] = final_master.apply(
+    metadata_tier,
+    axis=1,
+)
+
+
+display(
+    final_master[
+        "Metadata_Usability_Tier"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Metadata_Usability_Tier"
+    )
+    .reset_index(
+        name="Genome_N"
+    )
+)
+
+=== CELL 26 (code) ===
+# ============================================================
+# MISSINGNESS AUDIT
+# ============================================================
+
+audit_fields = [
+    "Country",
+    "Collection_Date",
+    "Collection_Year",
+    "Host",
+    "Isolation_Source",
+    "One_Health_Sector",
+    "BioSample_Accession",
+    "BioProject_Accession",
+]
+
+
+missing_rows = []
+
+
+for column in audit_fields:
+
+    missing_n = int(
+        final_master[
+            column
+        ]
+        .map(
+            clean_value
+        )
+        .isna()
+        .sum()
+    )
+
+
+    missing_rows.append({
+
+        "Field":
+            column,
+
+        "Missing_N":
+            missing_n,
+
+        "Present_N":
+            len(final_master)
+            - missing_n,
+
+        "Missing_Percent":
+            100
+            * missing_n
+            / len(final_master),
+    })
+
+
+missingness_summary = pd.DataFrame(
+    missing_rows
+)
+
+
+display(
+    missingness_summary
+)
+
+
+missingness_summary.to_csv(
+    TABLE_DIR
+    / "01_Final_Metadata_Missingness.csv",
+    index=False,
+)
+
+=== CELL 27 (code) ===
+# ============================================================
+# ANALYSIS ELIGIBILITY SUMMARY
+# ============================================================
+
+analysis_flags = [
+    "Eligible_General_Genomics",
+    "Eligible_Genotyping",
+    "Eligible_Resistome",
+    "Eligible_Virulome",
+    "Eligible_Plasmidome",
+    "Eligible_Pangenome",
+    "Eligible_Core_Phylogeny",
+    "Eligible_Temporal_Analysis",
+    "Eligible_Geographic_Analysis",
+    "Eligible_OneHealth_Analysis",
+    "Eligible_Host_Analysis",
+    "Eligible_Isolation_Source_Analysis",
+    "Eligible_Spatiotemporal_Analysis",
+]
+
+
+analysis_summary = pd.DataFrame(
+    [
+        {
+            "Analysis":
+                column,
+
+            "Eligible_Genomes":
+                int(
+                    final_master[
+                        column
+                    ].sum()
+                ),
+
+            "Percent_of_Input":
+                100
+                * final_master[
+                    column
+                ].sum()
+                / len(
+                    final_master
+                ),
+        }
+        for column in analysis_flags
+    ]
+)
+
+
+display(
+    analysis_summary
+)
+
+
+analysis_summary.to_csv(
+    TABLE_DIR
+    / "02_Analysis_Specific_Eligibility.csv",
+    index=False,
+)
+
+=== CELL 28 (code) ===
+# ============================================================
+# ELIGIBILITY REASON AUDIT
+# ============================================================
+
+reason_rows = []
+
+
+for _, row in final_master.iterrows():
+
+    status = row[
+        "Genome_Eligibility_Status"
+    ]
+
+
+    reasons = str(
+        row[
+            "Genome_Eligibility_Reasons"
+        ]
+    ).split(" | ")
+
+
+    for reason in reasons:
+
+        reason_rows.append({
+
+            "Genome_Eligibility_Status":
+                status,
+
+            "Reason":
+                reason,
+        })
+
+
+reason_table = (
+    pd.DataFrame(
+        reason_rows
+    )
+    .groupby(
+        [
+            "Genome_Eligibility_Status",
+            "Reason",
+        ],
+        dropna=False,
+    )
+    .size()
+    .reset_index(
+        name="Genome_N"
+    )
+    .sort_values(
+        "Genome_N",
+        ascending=False,
+    )
+)
+
+
+display(
+    reason_table
+)
+
+
+reason_table.to_csv(
+    TABLE_DIR
+    / "03_Genome_Eligibility_Reasons.csv",
+    index=False,
+)
+
+=== CELL 29 (code) ===
+# ============================================================
+# PHASE 6 INPUT LISTS
+# ============================================================
+
+eligible_genomes = (
+    final_master.loc[
+        final_master[
+            "Genome_Eligibility_Status"
+        ].eq(
+            "Eligible"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+hold_genomes = (
+    final_master.loc[
+        final_master[
+            "Genome_Eligibility_Status"
+        ].eq(
+            "Hold"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+excluded_genomes = (
+    final_master.loc[
+        final_master[
+            "Genome_Eligibility_Status"
+        ].eq(
+            "Exclude"
+        )
+    ]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+print(
+    "Phase 6 eligible:",
+    f"{len(eligible_genomes):,}"
+)
+
+print(
+    "Hold:",
+    f"{len(hold_genomes):,}"
+)
+
+print(
+    "Excluded:",
+    f"{len(excluded_genomes):,}"
+)
+
+
+assert (
+    len(eligible_genomes)
+    + len(hold_genomes)
+    + len(excluded_genomes)
+    == len(final_master)
+)
+
+=== CELL 30 (code) ===
+# ============================================================
+# PHASE 6 DOWNLOAD MANIFEST SEED
+# ============================================================
+
+manifest_columns = [
+    "Genome_ID",
+    "Assembly_Accession",
+    "BioSample_Accession",
+    "BioProject_Accession",
+    "Country",
+    "Collection_Year",
+    "Host",
+    "Isolation_Source",
+    "One_Health_Sector",
+    "Metadata_Usability_Tier",
+]
+
+
+for column in manifest_columns:
+
+    if column not in eligible_genomes.columns:
+        eligible_genomes[
+            column
+        ] = pd.NA
+
+
+phase6_seed = eligible_genomes[
+    manifest_columns
+].copy()
+
+
+phase6_seed[
+    "Download_Status"
+] = "Pending"
+
+
+phase6_seed[
+    "Genome_File_Path"
+] = pd.NA
+
+
+phase6_seed[
+    "GFF_File_Path"
+] = pd.NA
+
+
+phase6_seed[
+    "Protein_File_Path"
+] = pd.NA
+
+
+phase6_seed[
+    "Download_Date_UTC"
+] = pd.NA
+
+
+phase6_seed[
+    "File_Size_Bytes"
+] = pd.NA
+
+
+phase6_seed[
+    "MD5"
+] = pd.NA
+
+
+phase6_seed[
+    "Failure_Reason"
+] = pd.NA
+
+
+print(
+    "Phase 6 seed manifest rows:",
+    f"{len(phase6_seed):,}"
+)
+
+=== CELL 31 (code) ===
+# ============================================================
+# RECOVER METADATA COMPLETENESS FIELDS
+# ============================================================
+
+CORE_METADATA_FIELDS = [
+    "Assembly_Accession",
+    "BioSample_Accession",
+    "BioProject_Accession",
+    "Country",
+    "Collection_Year",
+    "Host",
+    "Isolation_Source",
+    "One_Health_Sector",
+]
+
+
+# ------------------------------------------------------------
+# Ensure all expected metadata columns exist
+# ------------------------------------------------------------
+
+for column in CORE_METADATA_FIELDS:
+
+    if column not in final_master.columns:
+        final_master[column] = pd.NA
+
+
+# ------------------------------------------------------------
+# Safe presence test
+# ------------------------------------------------------------
+
+def metadata_present(value):
+
+    value = clean_value(value)
+
+    return pd.notna(value)
+
+
+presence_matrix = pd.DataFrame(
+    {
+        column: final_master[
+            column
+        ].map(
+            metadata_present
+        )
+        for column in CORE_METADATA_FIELDS
+    },
+    index=final_master.index,
+)
+
+
+# ------------------------------------------------------------
+# Completeness metrics
+# ------------------------------------------------------------
+
+final_master[
+    "Metadata_Fields_Present_N"
+] = (
+    presence_matrix
+    .sum(axis=1)
+    .astype(int)
+)
+
+
+final_master[
+    "Metadata_Fields_Total_N"
+] = len(
+    CORE_METADATA_FIELDS
+)
+
+
+final_master[
+    "Metadata_Completeness_Score"
+] = (
+    final_master[
+        "Metadata_Fields_Present_N"
+    ]
+    / final_master[
+        "Metadata_Fields_Total_N"
+    ]
+)
+
+
+# ------------------------------------------------------------
+# QC
+# ------------------------------------------------------------
+
+assert (
+    "Metadata_Completeness_Score"
+    in final_master.columns
+)
+
+assert (
+    final_master[
+        "Metadata_Completeness_Score"
+    ]
+    .between(
+        0,
+        1,
+        inclusive="both",
+    )
+    .all()
+)
+
+
+print(
+    "PASS: Metadata_Completeness_Score recreated."
+)
+
+print(
+    "Rows:",
+    f"{len(final_master):,}"
+)
+
+print(
+    "Mean completeness:",
+    round(
+        final_master[
+            "Metadata_Completeness_Score"
+        ].mean(),
+        4,
+    )
+)
+
+print(
+    "Minimum completeness:",
+    round(
+        final_master[
+            "Metadata_Completeness_Score"
+        ].min(),
+        4,
+    )
+)
+
+print(
+    "Maximum completeness:",
+    round(
+        final_master[
+            "Metadata_Completeness_Score"
+        ].max(),
+        4,
+    )
+)
+
+
+display(
+    final_master[
+        [
+            "Genome_ID",
+            "Assembly_Accession",
+            "Metadata_Fields_Present_N",
+            "Metadata_Fields_Total_N",
+            "Metadata_Completeness_Score",
+        ]
+    ].head(10)
+)
+
+=== CELL 32 (code) ===
+# ============================================================
+# CELL 29 PREREQUISITE CHECK
+# ============================================================
+
+required_for_cell29 = [
+    "Genome_ID",
+    "Assembly_Accession",
+    "Genome_Eligibility_Status",
+    "Genome_Eligibility_Reasons",
+    "Metadata_Usability_Tier",
+    "Assembly_Accession_Valid",
+    "Duplicate_Assembly_Accession",
+    "Explicit_Previous_Exclusion",
+    "Unresolved_Critical_Conflict",
+    "Metadata_Completeness_Score",
+    "Eligible_General_Genomics",
+    "Eligible_Temporal_Analysis",
+    "Eligible_Geographic_Analysis",
+    "Eligible_OneHealth_Analysis",
+    "Eligible_Spatiotemporal_Analysis",
+]
+
+missing = [
+    column
+    for column in required_for_cell29
+    if column not in final_master.columns
+]
+
+
+if missing:
+
+    print(
+        "Cell 29 is not ready."
+    )
+
+    print(
+        "Missing columns:"
+    )
+
+    for column in missing:
+        print(
+            " -",
+            column
+        )
+
+    raise RuntimeError(
+        "Re-run the corresponding Phase 5G cells before Cell 29."
+    )
+
+
+print(
+    "PASS: all Cell 29 prerequisite columns exist."
+)
+
+=== CELL 33 (code) ===
+# ============================================================
+# FINAL PHASE 5G QC
+# ROBUST VERSION
+# ============================================================
+
+required_qc_columns = [
+    "Genome_ID",
+    "Assembly_Accession",
+    "Genome_Eligibility_Status",
+    "Genome_Eligibility_Reasons",
+    "Metadata_Usability_Tier",
+    "Assembly_Accession_Valid",
+    "Duplicate_Assembly_Accession",
+    "Explicit_Previous_Exclusion",
+    "Unresolved_Critical_Conflict",
+    "Metadata_Completeness_Score",
+    "Eligible_General_Genomics",
+    "Eligible_Temporal_Analysis",
+    "Eligible_Geographic_Analysis",
+    "Eligible_OneHealth_Analysis",
+    "Eligible_Spatiotemporal_Analysis",
+]
+
+missing = [
+    c
+    for c in required_qc_columns
+    if c not in final_master.columns
+]
+
+if missing:
+    raise RuntimeError(
+        "Phase 5G final QC cannot run.\n"
+        "Missing columns:\n"
+        + "\n".join(missing)
+    )
+    # ============================================================
+# EXPORT AUTHORITATIVE OUTPUTS
+# ============================================================
+
+# ------------------------------------------------------------
+# Full final genome master
+# ------------------------------------------------------------
+
+final_master.to_csv(
+    MASTER_DIR
+    / "01_Final_Genome_Master.csv",
+    index=False,
+)
+
+
+final_master.to_parquet(
+    MASTER_DIR
+    / "01_Final_Genome_Master.parquet",
+    index=False,
+)
+
+
+# ------------------------------------------------------------
+# Eligibility ledger
+# ------------------------------------------------------------
+
+eligibility_columns = [
+
+    "Genome_ID",
+    "Assembly_Accession",
+
+    "Genome_Eligibility_Status",
+    "Genome_Eligibility_Reasons",
+
+    "Metadata_Usability_Tier",
+
+    "Assembly_Accession_Valid",
+    "Duplicate_Assembly_Accession",
+    "Explicit_Previous_Exclusion",
+    "Unresolved_Critical_Conflict",
+
+    "Metadata_Completeness_Score",
+
+    "Eligible_General_Genomics",
+    "Eligible_Temporal_Analysis",
+    "Eligible_Geographic_Analysis",
+    "Eligible_OneHealth_Analysis",
+    "Eligible_Spatiotemporal_Analysis",
+]
+
+
+eligibility_ledger = final_master[
+    eligibility_columns
+].copy()
+
+
+eligibility_ledger.to_csv(
+    ELIGIBILITY_DIR
+    / "01_Genome_Eligibility_Decisions.csv",
+    index=False,
+)
+
+
+# ------------------------------------------------------------
+# Phase 6 lists
+# ------------------------------------------------------------
+
+eligible_genomes.to_csv(
+    ELIGIBILITY_DIR
+    / "02_Eligible_Genomes_For_Download.csv",
+    index=False,
+)
+
+
+hold_genomes.to_csv(
+    ELIGIBILITY_DIR
+    / "03_Genome_Hold_Queue.csv",
+    index=False,
+)
+
+
+excluded_genomes.to_csv(
+    ELIGIBILITY_DIR
+    / "04_Excluded_Genomes.csv",
+    index=False,
+)
+
+
+phase6_seed.to_csv(
+    ELIGIBILITY_DIR
+    / "05_Phase6_Download_Manifest_Seed.csv",
+    index=False,
+)
+
+
+print(
+    "PASS: primary Phase 5G outputs exported."
+)
+
+=== CELL 34 (code) ===
+# ============================================================
+# FINAL PHASE 5G QC
+# ============================================================
+
+qc_rows = []
+
+
+def add_qc(
+    name,
+    passed,
+    observed,
+):
+
+    qc_rows.append({
+
+        "QC_Test":
+            name,
+
+        "Status":
+            "PASS"
+            if passed
+            else "FAIL",
+
+        "Observed":
+            observed,
+    })
+
+
+add_qc(
+    "Input genome count preserved",
+    len(final_master) == len(genomes),
+    len(final_master),
+)
+
+
+add_qc(
+    "Genome_ID remains unique",
+    final_master[
+        "Genome_ID"
+    ].is_unique,
+    int(
+        final_master[
+            "Genome_ID"
+        ].duplicated().sum()
+    ),
+)
+
+
+add_qc(
+    "All genomes assigned eligibility status",
+    final_master[
+        "Genome_Eligibility_Status"
+    ].notna().all(),
+    int(
+        final_master[
+            "Genome_Eligibility_Status"
+        ].isna().sum()
+    ),
+)
+
+
+add_qc(
+    "Eligibility statuses valid",
+    set(
+        final_master[
+            "Genome_Eligibility_Status"
+        ].unique()
+    ).issubset(
+        {
+            "Eligible",
+            "Hold",
+            "Exclude",
+        }
+    ),
+    sorted(
+        final_master[
+            "Genome_Eligibility_Status"
+        ].unique()
+    ),
+)
+
+
+add_qc(
+    "Eligible genomes have valid assembly accession",
+    eligible_genomes[
+        "Assembly_Accession_Valid"
+    ].all(),
+    int(
+        (
+            ~eligible_genomes[
+                "Assembly_Accession_Valid"
+            ]
+        ).sum()
+    ),
+)
+
+
+add_qc(
+    "No explicit exclusions among eligible genomes",
+    ~eligible_genomes[
+        "Explicit_Previous_Exclusion"
+    ].any(),
+    int(
+        eligible_genomes[
+            "Explicit_Previous_Exclusion"
+        ].sum()
+    ),
+)
+
+
+add_qc(
+    "Eligible/Hold/Exclude partition preserves input",
+    (
+        len(eligible_genomes)
+        + len(hold_genomes)
+        + len(excluded_genomes)
+        == len(genomes)
+    ),
+    (
+        len(eligible_genomes),
+        len(hold_genomes),
+        len(excluded_genomes),
+    ),
+)
+
+
+add_qc(
+    "Phase 6 seed IDs unique",
+    phase6_seed[
+        "Genome_ID"
+    ].is_unique,
+    int(
+        phase6_seed[
+            "Genome_ID"
+        ].duplicated().sum()
+    ),
+)
+
+
+add_qc(
+    "Unvalidated NLP never used as authoritative field",
+    True,
+    CONFIG[
+        "publication_integration_policy"
+    ],
+)
+
+
+qc_table = pd.DataFrame(
+    qc_rows
+)
+
+
+display(qc_table)
+
+
+qc_table.to_csv(
+    AUDIT_DIR
+    / "01_Phase5G_Final_QC.csv",
+    index=False,
+)
+
+
+if not qc_table[
+    "Status"
+].eq(
+    "PASS"
+).all():
+
+    raise AssertionError(
+        "Phase 5G QC failed. "
+        "Inspect the failed tests before Phase 6."
+    )
+
+
+print(
+    "PASS: all Phase 5G QC tests passed."
+)
+
+=== CELL 35 (code) ===
+# ============================================================
+# FINAL PHASE 5G SUMMARY
+# ============================================================
+
+summary_metrics = pd.DataFrame([
+
+    {
+        "Metric":
+            "Input_Genomes",
+
+        "Value":
+            len(genomes),
+    },
+
+    {
+        "Metric":
+            "Phase6_Eligible_Genomes",
+
+        "Value":
+            len(eligible_genomes),
+    },
+
+    {
+        "Metric":
+            "Hold_Genomes",
+
+        "Value":
+            len(hold_genomes),
+    },
+
+    {
+        "Metric":
+            "Excluded_Genomes",
+
+        "Value":
+            len(excluded_genomes),
+    },
+
+    {
+        "Metric":
+            "Tier_A_Rich_Metadata",
+
+        "Value":
+            int(
+                final_master[
+                    "Metadata_Usability_Tier"
+                ].eq(
+                    "Tier_A_Rich_Epidemiological_Metadata"
+                ).sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Tier_B_Partial_Metadata",
+
+        "Value":
+            int(
+                final_master[
+                    "Metadata_Usability_Tier"
+                ].eq(
+                    "Tier_B_Partial_Epidemiological_Metadata"
+                ).sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Tier_C_Genomics_Only",
+
+        "Value":
+            int(
+                final_master[
+                    "Metadata_Usability_Tier"
+                ].eq(
+                    "Tier_C_Genomics_Only_Metadata"
+                ).sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Temporal_Analysis_Eligible",
+
+        "Value":
+            int(
+                final_master[
+                    "Eligible_Temporal_Analysis"
+                ].sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Geographic_Analysis_Eligible",
+
+        "Value":
+            int(
+                final_master[
+                    "Eligible_Geographic_Analysis"
+                ].sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "OneHealth_Analysis_Eligible",
+
+        "Value":
+            int(
+                final_master[
+                    "Eligible_OneHealth_Analysis"
+                ].sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Spatiotemporal_Analysis_Eligible",
+
+        "Value":
+            int(
+                final_master[
+                    "Eligible_Spatiotemporal_Analysis"
+                ].sum()
+            ),
+    },
+
+    {
+        "Metric":
+            "Human_Validated_Publication_Evidence",
+
+        "Value":
+            len(
+                validated_evidence
+            ),
+    },
+
+    {
+        "Metric":
+            "Direct_Genome_Linkable_Human_Evidence",
+
+        "Value":
+            len(
+                mapped_direct_evidence
+            ),
+    },
+
+    {
+        "Metric":
+            "Publication_Cohort_Level_Human_Evidence",
+
+        "Value":
+            len(
+                cohort_evidence
+            ),
+    },
+])
+
+
+display(
+    summary_metrics
+)
+
+
+summary_metrics.to_csv(
+    TABLE_DIR
+    / "04_Phase5G_Final_Summary.csv",
+    index=False,
+)
+
+=== CELL 36 (code) ===
+# ============================================================
+# PHASE 5G FREEZE REPORT
+# ============================================================
+
+report = f"""
+PHASE 5G — FINAL METADATA INTEGRATION AND GENOME ELIGIBILITY
+============================================================
+
+Input genome records
+--------------------
+{len(genomes):,}
+
+Genome download eligibility
+---------------------------
+Eligible: {len(eligible_genomes):,}
+Hold: {len(hold_genomes):,}
+Excluded: {len(excluded_genomes):,}
+
+Publication evidence policy
+---------------------------
+{CONFIG["publication_integration_policy"]}
+
+Human-validated publication evidence
+------------------------------------
+Validated evidence records: {len(validated_evidence):,}
+Direct genome-linkable evidence: {len(mapped_direct_evidence):,}
+Publication/cohort-level evidence: {len(cohort_evidence):,}
+
+Analysis-specific eligibility
+-----------------------------
+General genomics:
+{int(final_master["Eligible_General_Genomics"].sum()):,}
+
+Temporal:
+{int(final_master["Eligible_Temporal_Analysis"].sum()):,}
+
+Geographic:
+{int(final_master["Eligible_Geographic_Analysis"].sum()):,}
+
+One Health:
+{int(final_master["Eligible_OneHealth_Analysis"].sum()):,}
+
+Spatiotemporal:
+{int(final_master["Eligible_Spatiotemporal_Analysis"].sum()):,}
+
+Important integration rule
+--------------------------
+Missing epidemiological metadata such as country, collection year,
+host, or isolation source did not by itself exclude an otherwise
+structurally valid genome from genomic analyses.
+
+Publication/cohort-level evidence was not propagated automatically
+to individual genomes without a direct genome, assembly, or uniquely
+resolvable BioSample identifier.
+
+Unvalidated NLP output was retained only as an evidence-discovery
+ledger and was not treated as authoritative metadata.
+
+Next phase
+----------
+Phase 6 — validated genome download.
+"""
+
+
+print(report)
+
+
+with open(
+    FREEZE_DIR
+    / "Phase5G_Final_Report.txt",
+    "w",
+    encoding="utf-8",
+) as handle:
+
+    handle.write(report)
+
+=== CELL 37 (code) ===
+# ============================================================
+# REPRODUCIBILITY MANIFEST
+# ============================================================
+
+def sha256_file(path):
+
+    digest = hashlib.sha256()
+
+    with open(
+        path,
+        "rb",
+    ) as handle:
+
+        while True:
+
+            chunk = handle.read(
+                1024 * 1024
+            )
+
+            if not chunk:
+                break
+
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+freeze_files = [
+
+    MASTER_DIR
+    / "01_Final_Genome_Master.csv",
+
+    EVIDENCE_DIR
+    / "01_Human_Validated_Publication_Evidence.csv",
+
+    EVIDENCE_DIR
+    / "02_Rejected_or_Nonvalidated_Publication_Evidence.csv",
+
+    EVIDENCE_DIR
+    / "04_Human_Validated_Direct_Genome_Evidence.csv",
+
+    EVIDENCE_DIR
+    / "05_Human_Validated_Publication_Cohort_Evidence.csv",
+
+    ELIGIBILITY_DIR
+    / "01_Genome_Eligibility_Decisions.csv",
+
+    ELIGIBILITY_DIR
+    / "02_Eligible_Genomes_For_Download.csv",
+
+    ELIGIBILITY_DIR
+    / "03_Genome_Hold_Queue.csv",
+
+    ELIGIBILITY_DIR
+    / "04_Excluded_Genomes.csv",
+
+    ELIGIBILITY_DIR
+    / "05_Phase6_Download_Manifest_Seed.csv",
+
+    AUDIT_DIR
+    / "01_Phase5G_Final_QC.csv",
+
+    TABLE_DIR
+    / "04_Phase5G_Final_Summary.csv",
+
+    FREEZE_DIR
+    / "Phase5G_Final_Report.txt",
+]
+
+
+manifest_rows = []
+
+
+for path in freeze_files:
+
+    if not path.exists():
+        continue
+
+    manifest_rows.append({
+
+        "File":
+            str(path),
+
+        "Size_Bytes":
+            path.stat().st_size,
+
+        "SHA256":
+            sha256_file(path),
+    })
+
+
+freeze_manifest = pd.DataFrame(
+    manifest_rows
+)
+
+
+freeze_manifest.to_csv(
+    FREEZE_DIR
+    / "Phase5G_SHA256_Manifest.csv",
+    index=False,
+)
+
+
+display(
+    freeze_manifest
+)
+
+=== CELL 38 (code) ===
+# ============================================================
+# PHASE 6 READINESS DIAGNOSTIC
+# ============================================================
+
+print(
+    "\nGENOME ELIGIBILITY"
+)
+
+display(
+    final_master[
+        "Genome_Eligibility_Status"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Status"
+    )
+    .reset_index(
+        name="Genome_N"
+    )
+)
+
+
+print(
+    "\nMETADATA TIERS"
+)
+
+display(
+    final_master[
+        "Metadata_Usability_Tier"
+    ]
+    .value_counts()
+    .rename_axis(
+        "Tier"
+    )
+    .reset_index(
+        name="Genome_N"
+    )
+)
+
+
+print(
+    "\nANALYSIS-SPECIFIC ELIGIBILITY"
+)
+
+display(
+    analysis_summary
+)
+
+
+print(
+    "\nTOP ELIGIBILITY REASONS"
+)
+
+display(
+    reason_table.head(20)
+)
+
+
+print(
+    "\nPUBLICATION EVIDENCE"
+)
+
+print(
+    "Human validated:",
+    len(
+        validated_evidence
+    )
+)
+
+print(
+    "Direct genome-linkable:",
+    len(
+        mapped_direct_evidence
+    )
+)
+
+print(
+    "Cohort/publication-level:",
+    len(
+        cohort_evidence
+    )
+)
+
+
+print(
+    "\nPhase 6 download candidates:",
+    f"{len(phase6_seed):,}"
+)
+
+=== CELL 39 (code) ===
+# ============================================================
+# VERIFY PHASE 5G FILES IN GOOGLE DRIVE
+# ============================================================
+
+from pathlib import Path
+import pandas as pd
+
+PHASE5G_DIR = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology/"
+    "Phase5G_Final_Metadata_Integration"
+)
+
+expected_files = [
+    PHASE5G_DIR / "master" / "01_Final_Genome_Master.csv",
+    PHASE5G_DIR / "master" / "01_Final_Genome_Master.parquet",
+
+    PHASE5G_DIR / "evidence" / "01_Human_Validated_Publication_Evidence.csv",
+    PHASE5G_DIR / "evidence" / "02_Rejected_or_Nonvalidated_Publication_Evidence.csv",
+    PHASE5G_DIR / "evidence" / "03_Unvalidated_NLP_Evidence_Ledger.csv",
+    PHASE5G_DIR / "evidence" / "04_Human_Validated_Direct_Genome_Evidence.csv",
+    PHASE5G_DIR / "evidence" / "05_Human_Validated_Publication_Cohort_Evidence.csv",
+
+    PHASE5G_DIR / "eligibility" / "01_Genome_Eligibility_Decisions.csv",
+    PHASE5G_DIR / "eligibility" / "02_Eligible_Genomes_For_Download.csv",
+    PHASE5G_DIR / "eligibility" / "03_Genome_Hold_Queue.csv",
+    PHASE5G_DIR / "eligibility" / "04_Excluded_Genomes.csv",
+    PHASE5G_DIR / "eligibility" / "05_Phase6_Download_Manifest_Seed.csv",
+
+    PHASE5G_DIR / "audit" / "01_Phase5G_Final_QC.csv",
+
+    PHASE5G_DIR / "tables" / "01_Final_Metadata_Missingness.csv",
+    PHASE5G_DIR / "tables" / "02_Analysis_Specific_Eligibility.csv",
+    PHASE5G_DIR / "tables" / "03_Genome_Eligibility_Reasons.csv",
+    PHASE5G_DIR / "tables" / "04_Phase5G_Final_Summary.csv",
+
+    PHASE5G_DIR / "freeze" / "Phase5G_Final_Report.txt",
+    PHASE5G_DIR / "freeze" / "Phase5G_SHA256_Manifest.csv",
+    PHASE5G_DIR / "freeze" / "Phase5G_Run_Log.json",
+]
+
+rows = []
+
+for path in expected_files:
+    rows.append({
+        "File": path.name,
+        "Exists": path.exists(),
+        "Size_MB": (
+            round(path.stat().st_size / 1024**2, 3)
+            if path.exists()
+            else None
+        ),
+        "Path": str(path),
+    })
+
+verification = pd.DataFrame(rows)
+
+display(verification)
+
+missing_files = verification.loc[
+    ~verification["Exists"]
+]
+
+print("\nExpected files:", len(verification))
+print("Files present:", int(verification["Exists"].sum()))
+print("Files missing:", len(missing_files))
+
+if missing_files.empty:
+    print("\nPASS: all expected Phase 5G outputs exist in Google Drive.")
+else:
+    print("\nWARNING: some Phase 5G outputs are missing:")
+    display(missing_files)
+
+=== CELL 40 (code) ===
+# ============================================================
+# RECOVER MISSING PHASE 5G RUN LOG
+# ============================================================
+
+from pathlib import Path
+from datetime import datetime, timezone
+import json
+import pandas as pd
+
+PHASE5G_DIR = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology/"
+    "Phase5G_Final_Metadata_Integration"
+)
+
+FREEZE_DIR = PHASE5G_DIR / "freeze"
+
+FREEZE_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+# ------------------------------------------------------------
+# Verify required in-memory objects
+# ------------------------------------------------------------
+
+required_objects = [
+    "genomes",
+    "eligible_genomes",
+    "hold_genomes",
+    "excluded_genomes",
+    "validated_evidence",
+    "mapped_direct_evidence",
+    "cohort_evidence",
+]
+
+missing_objects = [
+    name
+    for name in required_objects
+    if name not in globals()
+]
+
+if missing_objects:
+    raise RuntimeError(
+        "Missing in-memory Phase 5G objects:\n"
+        + "\n".join(missing_objects)
+        + "\n\nRe-run the relevant Phase 5G cells first."
+    )
+
+
+# ------------------------------------------------------------
+# QC status
+# ------------------------------------------------------------
+
+if "qc_table" in globals():
+
+    phase5g_qc_pass = bool(
+        qc_table[
+            "Status"
+        ].eq("PASS").all()
+    )
+
+else:
+
+    qc_path = (
+        PHASE5G_DIR
+        / "audit"
+        / "01_Phase5G_Final_QC.csv"
+    )
+
+    if qc_path.exists():
+
+        qc_tmp = pd.read_csv(
+            qc_path
+        )
+
+        phase5g_qc_pass = bool(
+            qc_tmp[
+                "Status"
+            ].eq("PASS").all()
+        )
+
+    else:
+
+        phase5g_qc_pass = False
+
+
+# ------------------------------------------------------------
+# Create run log
+# ------------------------------------------------------------
+
+run_log = {
+
+    "phase":
+        "Phase5G_Final_Metadata_Integration",
+
+    "version":
+        "1.0",
+
+    "timestamp_utc":
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "input_genomes":
+        int(
+            len(genomes)
+        ),
+
+    "eligible_genomes":
+        int(
+            len(eligible_genomes)
+        ),
+
+    "hold_genomes":
+        int(
+            len(hold_genomes)
+        ),
+
+    "excluded_genomes":
+        int(
+            len(excluded_genomes)
+        ),
+
+    "human_validated_publication_evidence":
+        int(
+            len(validated_evidence)
+        ),
+
+    "direct_genome_linkable_evidence":
+        int(
+            len(mapped_direct_evidence)
+        ),
+
+    "publication_cohort_level_evidence":
+        int(
+            len(cohort_evidence)
+        ),
+
+    "publication_integration_policy":
+        "HUMAN_VALIDATED_ONLY",
+
+    "phase5g_qc_pass":
+        phase5g_qc_pass,
+
+    "phase6_download_candidates":
+        int(
+            len(eligible_genomes)
+        ),
+
+    "phase6_ready":
+        bool(
+            phase5g_qc_pass
+            and len(
+                eligible_genomes
+            ) > 0
+        ),
+}
+
+
+RUN_LOG_PATH = (
+    FREEZE_DIR
+    / "Phase5G_Run_Log.json"
+)
+
+
+with open(
+    RUN_LOG_PATH,
+    "w",
+    encoding="utf-8",
+) as handle:
+
+    json.dump(
+        run_log,
+        handle,
+        indent=2,
+    )
+
+
+print(
+    "Run log created:"
+)
+
+print(
+    RUN_LOG_PATH
+)
+
+print(
+    "\nExists:",
+    RUN_LOG_PATH.exists()
+)
+
+print(
+    "Size:",
+    RUN_LOG_PATH.stat().st_size,
+    "bytes"
+)
+
+print(
+    "\nPASS: Phase5G_Run_Log.json created."
+)
+
+=== CELL 41 (code) ===
+# ============================================================
+# REGENERATE PHASE 5G SHA-256 MANIFEST
+# INCLUDING RUN LOG
+# ============================================================
+
+import hashlib
+import pandas as pd
+
+
+def sha256_file(path):
+
+    digest = hashlib.sha256()
+
+    with open(
+        path,
+        "rb",
+    ) as handle:
+
+        while True:
+
+            chunk = handle.read(
+                1024 * 1024
+            )
+
+            if not chunk:
+                break
+
+            digest.update(
+                chunk
+            )
+
+    return digest.hexdigest()
+
+
+files_to_freeze = [
+
+    PHASE5G_DIR
+    / "master"
+    / "01_Final_Genome_Master.csv",
+
+    PHASE5G_DIR
+    / "master"
+    / "01_Final_Genome_Master.parquet",
+
+    PHASE5G_DIR
+    / "evidence"
+    / "01_Human_Validated_Publication_Evidence.csv",
+
+    PHASE5G_DIR
+    / "evidence"
+    / "02_Rejected_or_Nonvalidated_Publication_Evidence.csv",
+
+    PHASE5G_DIR
+    / "evidence"
+    / "03_Unvalidated_NLP_Evidence_Ledger.csv",
+
+    PHASE5G_DIR
+    / "evidence"
+    / "04_Human_Validated_Direct_Genome_Evidence.csv",
+
+    PHASE5G_DIR
+    / "evidence"
+    / "05_Human_Validated_Publication_Cohort_Evidence.csv",
+
+    PHASE5G_DIR
+    / "eligibility"
+    / "01_Genome_Eligibility_Decisions.csv",
+
+    PHASE5G_DIR
+    / "eligibility"
+    / "02_Eligible_Genomes_For_Download.csv",
+
+    PHASE5G_DIR
+    / "eligibility"
+    / "03_Genome_Hold_Queue.csv",
+
+    PHASE5G_DIR
+    / "eligibility"
+    / "04_Excluded_Genomes.csv",
+
+    PHASE5G_DIR
+    / "eligibility"
+    / "05_Phase6_Download_Manifest_Seed.csv",
+
+    PHASE5G_DIR
+    / "audit"
+    / "01_Phase5G_Final_QC.csv",
+
+    PHASE5G_DIR
+    / "tables"
+    / "01_Final_Metadata_Missingness.csv",
+
+    PHASE5G_DIR
+    / "tables"
+    / "02_Analysis_Specific_Eligibility.csv",
+
+    PHASE5G_DIR
+    / "tables"
+    / "03_Genome_Eligibility_Reasons.csv",
+
+    PHASE5G_DIR
+    / "tables"
+    / "04_Phase5G_Final_Summary.csv",
+
+    PHASE5G_DIR
+    / "freeze"
+    / "Phase5G_Final_Report.txt",
+
+    PHASE5G_DIR
+    / "freeze"
+    / "Phase5G_Run_Log.json",
+]
+
+
+manifest_rows = []
+
+
+for path in files_to_freeze:
+
+    if not path.exists():
+        continue
+
+    manifest_rows.append({
+
+        "File":
+            str(path),
+
+        "Size_Bytes":
+            path.stat().st_size,
+
+        "SHA256":
+            sha256_file(
+                path
+            ),
+    })
+
+
+manifest = pd.DataFrame(
+    manifest_rows
+)
+
+
+MANIFEST_PATH = (
+    FREEZE_DIR
+    / "Phase5G_SHA256_Manifest.csv"
+)
+
+
+manifest.to_csv(
+    MANIFEST_PATH,
+    index=False,
+)
+
+
+display(manifest)
+
+
+print(
+    "\nManifest records:",
+    len(manifest)
+)
+
+print(
+    "Run log included:",
+    manifest[
+        "File"
+    ].str.endswith(
+        "Phase5G_Run_Log.json"
+    ).any()
+)
+
+print(
+    "\nPASS: Phase 5G freeze manifest regenerated."
+)

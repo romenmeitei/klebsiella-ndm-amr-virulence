@@ -1,0 +1,819 @@
+# ============================================================
+# GLOBAL_AMR
+# PHASE 5G-R1A — REPOSITORY METADATA RESTORATION
+# VERSION: 1.0
+#
+# Original research files remain unchanged.
+# Outputs are provisional pending semantic validation.
+# ============================================================
+
+from pathlib import Path
+from datetime import date, datetime, timezone
+from calendar import monthrange
+import pandas as pd
+import hashlib
+import json
+import re
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+ROOT = Path(
+    "/content/drive/MyDrive/"
+    "Klebsiella_Global_Genomic_Epidemiology"
+)
+
+SOURCE = (
+    ROOT /
+    "Phase5G_Final_Metadata_Integration/"
+    "master/01_Final_Genome_Master.parquet"
+)
+
+OUT = ROOT / "Phase5G_R1_Corrected_Metadata" / "R1A"
+
+RETRIEVAL_DATE = date(2026, 7, 27)
+
+EXPECTED_N = 124081
+
+assert SOURCE.is_file(), SOURCE
+
+# Prevent accidental replacement of a previous revision.
+assert not OUT.exists(), f"Output already exists: {OUT}"
+
+MISSING = {
+    "", "-", "--", "nan", "none", "null", "na", "n/a",
+    "unknown", "missing", "unresolved", "unspecified",
+    "uncertain", "not available", "not applicable",
+    "not collected", "not provided", "not reported",
+    "not determined", "restricted access"
+}
+
+print("=== PHASE 5G-R1A START ===")
+
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+source_hash = sha256(SOURCE)
+
+EXPECTED_HASH = (
+    "aafd4cdf777afccf6386e3a090ff0d519c"
+    "231d65dd079076a7a6256898565c1e"
+)
+
+assert source_hash == EXPECTED_HASH, (
+    "Source checksum differs from original "
+    "Phase 5G manifest. Stop and investigate."
+)
+
+print("Source SHA256: PASS")
+
+master = pd.read_parquet(SOURCE)
+
+assert len(master) == EXPECTED_N
+assert master["Genome_ID"].notna().all()
+assert master["Genome_ID"].is_unique
+assert master["Assembly_Accession"].notna().all()
+assert master["Assembly_Accession"].is_unique
+
+print("Input cohort:", len(master))
+
+
+def clean(series):
+
+    s = (
+        series.astype("string")
+        .str.strip()
+        .str.replace(r"\s+", " ", regex=True)
+    )
+
+    return s.mask(s.str.casefold().isin(MISSING))
+
+
+def normalized(series):
+
+    return clean(series).str.casefold()
+
+
+# ============================================================
+# 2. RESTORE REPOSITORY METADATA
+# ============================================================
+
+base = master[
+    [
+        "Genome_ID",
+        "Assembly_Accession",
+        "BioSample_Accession",
+        "BioProject_Accession",
+        "Organism_Name_NCBI",
+        "Geographic_Location_Raw",
+        "Collection_Date_Raw",
+        "Country_Standardized",
+        "Host_Raw",
+        "Host_Category",
+        "Isolation_Source_Raw",
+        "One_Health_Sector"
+    ]
+].copy()
+
+base["Country_R1A"] = clean(
+    master["Country_Standardized"]
+)
+
+base["Host_R1A"] = clean(
+    master["Host_Raw"]
+)
+
+base["Isolation_Source_R1A"] = clean(
+    master["Isolation_Source_Raw"]
+)
+
+base["Collection_Date_R1A"] = clean(
+    master["Collection_Date_Raw"]
+)
+
+base["Country_Provenance"] = "NCBI_repository"
+base["Host_Provenance"] = "NCBI_repository"
+base["Isolation_Source_Provenance"] = "NCBI_repository"
+base["Collection_Date_Provenance"] = "NCBI_repository"
+
+for field in [
+
+    "Country",
+    "Host",
+    "Isolation_Source",
+    "Collection_Date"
+
+]:
+
+    base.loc[
+        base[f"{field}_R1A"].isna(),
+        f"{field}_Provenance"
+    ] = "Missing"
+
+print("\nRepository metadata restored.")
+
+
+# ============================================================
+# 3. PRECISION-AWARE COLLECTION DATE PARSING
+# ============================================================
+
+def endpoint(value):
+
+    """
+    Return lower bound, upper bound and precision.
+    Partial dates retain their uncertainty.
+    """
+
+    if re.fullmatch(r"\d{4}", value):
+
+        y = int(value)
+
+        return (
+            date(y, 1, 1),
+            date(y, 12, 31),
+            "Year_only"
+        )
+
+    if re.fullmatch(r"\d{4}-\d{2}", value):
+
+        y, m = map(int, value.split("-"))
+
+        return (
+            date(y, m, 1),
+            date(y, m, monthrange(y, m)[1]),
+            "Year_month"
+        )
+
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+
+        d = date.fromisoformat(value)
+
+        return d, d, "Exact_date"
+
+    if re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}"
+        r"(?::\d{2}(?:\.\d+)?)?"
+        r"(?:Z|[+-]\d{2}:\d{2})?",
+        value
+    ):
+
+        d = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        ).date()
+
+        return d, d, "ISO_timestamp"
+
+    raise ValueError("Unsupported date format")
+
+
+def parse_date(value):
+
+    if pd.isna(value):
+
+        return (
+            None, None, None, "Missing"
+        )
+
+    s = str(value).strip()
+
+    try:
+
+        if "/" in s:
+
+            parts = s.split("/")
+
+            if len(parts) != 2:
+                raise ValueError("Invalid interval")
+
+            a, _, _ = endpoint(parts[0].strip())
+            _, b, _ = endpoint(parts[1].strip())
+
+            precision = "Date_interval"
+
+        elif re.fullmatch(
+            r"\d{4}\s*[-–]\s*\d{4}", s
+        ):
+
+            parts = re.split(r"[-–]", s)
+
+            a, _, _ = endpoint(parts[0].strip())
+            _, b, _ = endpoint(parts[1].strip())
+
+            precision = "Year_range"
+
+        else:
+
+            a, b, precision = endpoint(s)
+
+        if a > b:
+
+            return (
+                a.isoformat(),
+                b.isoformat(),
+                None,
+                "Invalid_reversed_interval"
+            )
+
+        if a > RETRIEVAL_DATE:
+
+            return (
+                a.isoformat(),
+                b.isoformat(),
+                None,
+                "Post_retrieval_date"
+            )
+
+        # Retain partial-date precision. A year-only
+        # record from 2026 remains a valid year candidate.
+        # Exact future dates are excluded above.
+
+        if a.year == b.year:
+
+            return (
+                a.isoformat(),
+                b.isoformat(),
+                a.year,
+                precision
+            )
+
+        return (
+            a.isoformat(),
+            b.isoformat(),
+            None,
+            "Multi_year_interval"
+        )
+
+    except (ValueError, OverflowError):
+
+        return (
+            None,
+            None,
+            None,
+            "Invalid_or_unsupported"
+        )
+
+
+parsed = pd.DataFrame(
+
+    [
+        parse_date(value)
+        for value in base["Collection_Date_R1A"]
+    ],
+
+    columns=[
+        "Collection_Date_Lower",
+        "Collection_Date_Upper",
+        "Collection_Year_R1A",
+        "Collection_Date_Status"
+    ],
+
+    index=base.index
+
+)
+
+base = pd.concat([base, parsed], axis=1)
+
+base["Collection_Year_R1A"] = (
+    base["Collection_Year_R1A"]
+    .astype("Int64")
+)
+
+base["Historical_Date_Review"] = (
+
+    base["Collection_Year_R1A"]
+    .le(1950)
+    .fillna(False)
+
+)
+
+base["Date_Upper_Bound_After_Retrieval"] = (
+
+    base["Collection_Date_Upper"]
+    .astype("string")
+    .gt(RETRIEVAL_DATE.isoformat())
+    .fillna(False)
+
+)
+
+base["Collection_Year_Original"] = (
+    pd.to_numeric(
+        master["Collection_Year"],
+        errors="coerce"
+    ).astype("Int64")
+)
+
+print("\n=== REVISED DATE STATUS ===")
+
+print(
+    base["Collection_Date_Status"]
+    .value_counts(dropna=False)
+    .to_string()
+)
+
+
+# ============================================================
+# 4. SUPPLEMENTARY EVIDENCE REVIEW QUEUE
+# ============================================================
+
+field_pairs = [
+
+    (
+        "Country",
+        "Country_Standardized",
+        "Resolved_Country"
+    ),
+
+    (
+        "Collection_Date",
+        "Collection_Date_Raw",
+        "Resolved_Collection_Date"
+    ),
+
+    (
+        "Host",
+        "Host_Raw",
+        "Resolved_Host"
+    ),
+
+    (
+        "Isolation_Source",
+        "Isolation_Source_Raw",
+        "Resolved_Isolation_Source"
+    )
+
+]
+
+queues = []
+
+for field, original_col, resolved_col in field_pairs:
+
+    original = normalized(master[original_col])
+
+    resolved = normalized(master[resolved_col])
+
+    supplementary_only = (
+        original.isna()
+        & resolved.notna()
+    )
+
+    difference = (
+        original.notna()
+        & resolved.notna()
+        & original.ne(resolved).fillna(False)
+    )
+
+    mask = supplementary_only | difference
+
+    q = master.loc[
+        mask,
+        [
+            "Genome_ID",
+            "Assembly_Accession",
+            "BioSample_Accession",
+            "BioProject_Accession",
+            "Phase3C_Contains_Propagated_Metadata",
+            "Phase3C_Propagated_Field_Count"
+        ]
+    ].copy()
+
+    q["Metadata_Field"] = field
+
+    q["Repository_Value"] = master.loc[
+        mask, original_col
+    ]
+
+    q["Resolved_Value"] = master.loc[
+        mask, resolved_col
+    ]
+
+    q["Review_Reason"] = "Source_text_difference"
+
+    q.loc[
+        supplementary_only.loc[mask],
+        "Review_Reason"
+    ] = "Supplementary_only_candidate"
+
+    q["Review_Status"] = "PENDING"
+
+    queues.append(q)
+
+review_queue = pd.concat(
+    queues,
+    ignore_index=True
+)
+
+print("\n=== SUPPLEMENTARY REVIEW QUEUE ===")
+
+print(
+    pd.crosstab(
+        review_queue["Metadata_Field"],
+        review_queue["Review_Reason"]
+    ).to_string()
+)
+
+
+# ============================================================
+# 5. PROVISIONAL METADATA AVAILABILITY FLAGS
+# ============================================================
+
+# These represent availability, not validated eligibility.
+
+base["Country_Recorded_R1A"] = (
+    base["Country_R1A"].notna()
+)
+
+base["Collection_Year_Unambiguous_R1A"] = (
+    base["Collection_Year_R1A"].notna()
+)
+
+base["Host_Recorded_R1A"] = (
+    base["Host_R1A"].notna()
+)
+
+base["Isolation_Source_Recorded_R1A"] = (
+    base["Isolation_Source_R1A"].notna()
+)
+
+base["Host_Classified_R1A"] = (
+
+    clean(base["Host_Category"])
+    .isin(["Human", "Animal", "Plant"])
+
+)
+
+VALID_SECTORS = {
+
+    "Human-clinical",
+    "Human-colonization",
+    "Human-unspecified",
+    "Animal",
+    "Food",
+    "Wastewater",
+    "Environment",
+    "Hospital-environment"
+
+}
+
+base["One_Health_Sector_R1A"] = clean(
+    master["One_Health_Sector"]
+).where(
+
+    clean(master["One_Health_Sector"])
+    .isin(VALID_SECTORS)
+
+)
+
+base["Sector_Recorded_R1A"] = (
+    base["One_Health_Sector_R1A"].notna()
+)
+
+base["Country_And_Year_Recorded_R1A"] = (
+
+    base["Country_Recorded_R1A"]
+
+    & base["Collection_Year_Unambiguous_R1A"]
+
+)
+
+base["Metadata_Revision_Status"] = (
+    "PROVISIONAL_PENDING_SEMANTIC_QC"
+)
+
+
+# ============================================================
+# 6. COVERAGE SUMMARY
+# ============================================================
+
+flag_columns = [
+
+    "Country_Recorded_R1A",
+    "Collection_Year_Unambiguous_R1A",
+    "Host_Recorded_R1A",
+    "Isolation_Source_Recorded_R1A",
+    "Host_Classified_R1A",
+    "Sector_Recorded_R1A",
+    "Country_And_Year_Recorded_R1A"
+
+]
+
+summary = pd.DataFrame([
+
+    {
+        "Field": field,
+        "Records": int(base[field].sum()),
+        "Total": len(base),
+        "Percent": round(
+            100 * base[field].mean(), 4
+        )
+    }
+
+    for field in flag_columns
+
+])
+
+print("\n=== PROVISIONAL METADATA COVERAGE ===")
+
+print(summary.to_string(index=False))
+
+
+# ============================================================
+# 7. TEMPORAL IMPACT AUDIT
+# ============================================================
+
+old = base["Collection_Year_Original"]
+
+new = base["Collection_Year_R1A"]
+
+year_audit = {
+
+    "Original_year_present":
+        int(old.notna().sum()),
+
+    "Revised_year_present":
+        int(new.notna().sum()),
+
+    "Original_year_removed":
+        int((old.notna() & new.isna()).sum()),
+
+    "Previously_missing_year_recovered":
+        int((old.isna() & new.notna()).sum()),
+
+    "Year_changed":
+        int(
+            (
+                old.notna()
+                & new.notna()
+                & old.ne(new).fillna(False)
+            ).sum()
+        )
+
+}
+
+print("\n=== COLLECTION YEAR IMPACT ===")
+
+print(json.dumps(year_audit, indent=2))
+
+epoch_rows = []
+
+for start, end in [
+
+    (2010, 2014),
+    (2015, 2019),
+    (2020, 2024),
+    (2025, 2025),
+    (2026, 2026)
+
+]:
+
+    a = old.between(start, end).fillna(False)
+
+    b = new.between(start, end).fillna(False)
+
+    epoch_rows.append({
+
+        "Epoch": f"{start}-{end}",
+
+        "Original_N": int(a.sum()),
+
+        "Revised_N": int(b.sum()),
+
+        "Removed_From_Epoch":
+            int((a & ~b).sum()),
+
+        "Added_To_Epoch":
+            int((~a & b).sum())
+
+    })
+
+epochs = pd.DataFrame(epoch_rows)
+
+print("\n=== TEMPORAL EPOCH IMPACT ===")
+
+print(epochs.to_string(index=False))
+
+
+# ============================================================
+# 8. FINAL STRUCTURAL QC
+# ============================================================
+
+assert len(base) == EXPECTED_N
+
+assert base["Genome_ID"].is_unique
+
+assert base["Assembly_Accession"].is_unique
+
+assert set(base["Assembly_Accession"]) == set(
+    master["Assembly_Accession"]
+)
+
+assert set(base["Genome_ID"]) == set(
+    master["Genome_ID"]
+)
+
+assert not (
+
+    base["Collection_Date_Status"]
+    .eq("Multi_year_interval")
+
+    & base["Collection_Year_R1A"].notna()
+
+).any()
+
+assert sha256(SOURCE) == source_hash
+
+print("\n=== STRUCTURAL QC: PASS ===")
+
+
+# ============================================================
+# 9. WRITE VERSIONED OUTPUTS
+# ============================================================
+
+OUT.mkdir(parents=True, exist_ok=False)
+
+base.to_csv(
+    OUT / "01_R1A_Repository_Metadata_Candidate.csv",
+    index=False
+)
+
+base.to_parquet(
+    OUT / "01_R1A_Repository_Metadata_Candidate.parquet",
+    index=False
+)
+
+review_queue.to_csv(
+    OUT / "02_R1A_Supplementary_Review_Queue.csv",
+    index=False
+)
+
+summary.to_csv(
+    OUT / "03_R1A_Metadata_Coverage.csv",
+    index=False
+)
+
+epochs.to_csv(
+    OUT / "04_R1A_Temporal_Epoch_Impact.csv",
+    index=False
+)
+
+date_audit = base.loc[
+
+    base["Collection_Date_Status"].isin([
+
+        "Date_interval",
+        "Year_range",
+        "Multi_year_interval",
+        "Post_retrieval_date",
+        "Invalid_reversed_interval",
+        "Invalid_or_unsupported"
+
+    ])
+
+    | base["Historical_Date_Review"]
+
+    | base["Date_Upper_Bound_After_Retrieval"]
+
+]
+
+date_audit.to_csv(
+    OUT / "05_R1A_Date_Review_Queue.csv",
+    index=False
+)
+
+run_log = {
+
+    "phase": "Phase5G_R1A",
+
+    "version": "1.0",
+
+    "timestamp_utc":
+        datetime.now(timezone.utc).isoformat(),
+
+    "source": str(SOURCE),
+
+    "source_sha256": source_hash,
+
+    "retrieval_date": RETRIEVAL_DATE.isoformat(),
+
+    "genome_records": len(base),
+
+    "supplementary_review_records":
+        len(review_queue),
+
+    "automatic_supplementary_integration": False,
+
+    "automatic_bioproject_propagation": False,
+
+    "original_files_modified": False,
+
+    "structural_qc_pass": True,
+
+    "semantic_qc_pass": None,
+
+    "release_status": "PROVISIONAL",
+
+    "year_audit": year_audit
+
+}
+
+(OUT / "06_R1A_Run_Log.json").write_text(
+
+    json.dumps(run_log, indent=2),
+
+    encoding="utf-8"
+
+)
+
+manifest = pd.DataFrame([
+
+    {
+
+        "File": path.name,
+
+        "Size_Bytes": path.stat().st_size,
+
+        "SHA256": sha256(path)
+
+    }
+
+    for path in sorted(OUT.iterdir())
+
+    if path.is_file()
+
+])
+
+manifest.to_csv(
+
+    OUT / "07_R1A_SHA256_Manifest.csv",
+
+    index=False
+
+)
+
+print("\n=== OUTPUT FILES ===")
+
+print(manifest.to_string(index=False))
+
+print("\nOutput directory:", OUT)
+
+print("\n=== PHASE 5G-R1A COMPLETE ===")
+
+print("Genome records:", len(base))
+
+print("Original files modified: 0")
+
+print("Original genomic analyses rerun: 0")
+
+print("Release status: PROVISIONAL")

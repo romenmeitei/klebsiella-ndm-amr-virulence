@@ -1,0 +1,688 @@
+HISTORICAL SOURCE REFERENCE — Phase 04
+Read only. Not a portable or independently replayed pipeline.
+Original staged source: workflow/04_nlp_extraction/notebooks/04_Publication_NLP_Extraction_Robust_Final.ipynb
+Original staged SHA-256: bcf2e60006caa6c8a397108962e9ef0fb2e6bc1f4d0705e61f94b6f4530ff4db
+Cell indices below are zero-based and preserved.
+
+=== CELL 0 (markdown) ===
+# Phase 4 — Robust Publication Linking and NLP Extraction
+
+This notebook is the consolidated, checkpointed replacement for the earlier Phase 4 notebooks.
+
+It reuses valid previous outputs, resumes incomplete retrieval, deduplicates PubMed records, rebuilds the evidence corpus, generates a unique evidence-level review queue, and applies strict QC before export.
+
+=== CELL 1 (markdown) ===
+## 1. Install dependencies
+
+=== CELL 2 (code) ===
+%pip install -q biopython pandas numpy requests tqdm openpyxl spacy lxml beautifulsoup4 pyarrow
+print("Dependencies installed.")
+
+=== CELL 3 (markdown) ===
+## 2. Imports, Drive mount, and configuration
+
+=== CELL 4 (code) ===
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+from datetime import datetime, timezone
+from getpass import getpass
+import re, json, time, hashlib, warnings
+
+import numpy as np
+import pandas as pd
+import requests
+from tqdm.auto import tqdm
+from Bio import Entrez
+import spacy
+
+warnings.filterwarnings("ignore")
+
+PROJECT_ROOT = Path("/content/drive/MyDrive/Klebsiella_Global_Genomic_Epidemiology")
+PHASE3_DIR = PROJECT_ROOT / "Phase3C_Final_Corrected"
+OLD_PHASE4_DIR = PROJECT_ROOT / "Phase4_Publication_NLP_Modular"
+PHASE4_DIR = PROJECT_ROOT / "Phase4_Publication_NLP_Robust_Final"
+CHECKPOINT_DIR = PHASE4_DIR / "checkpoints"
+RAW_DIR = PHASE4_DIR / "raw"
+PMC_JSON_DIR = RAW_DIR / "pmc_bioc_json"
+
+for folder in [PHASE4_DIR, CHECKPOINT_DIR, RAW_DIR, PMC_JSON_DIR]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+CONFIG = {
+    "email": "replace-with-contact@example.invalid",
+    "tool": "Klebsiella_Global_Genomics_Phase4_Robust",
+    "max_retries": 5,
+    "timeout_seconds": 90,
+    "checkpoint_every": 25,
+    "pubmed_batch_size": 100,
+    "minimum_high_confidence": 0.80,
+    "minimum_review_confidence": 0.55,
+}
+
+NCBI_API_KEY = getpass("Paste the NCBI API key, or press Enter to continue without one: ").strip()
+Entrez.email = CONFIG["email"]
+Entrez.tool = CONFIG["tool"]
+
+if NCBI_API_KEY:
+    Entrez.api_key = NCBI_API_KEY
+    REQUEST_INTERVAL = 0.12
+else:
+    REQUEST_INTERVAL = 0.40
+
+print("Phase 3 input:", PHASE3_DIR)
+print("Previous Phase 4:", OLD_PHASE4_DIR)
+print("Final Phase 4 output:", PHASE4_DIR)
+
+=== CELL 5 (markdown) ===
+## 3. Helper functions
+
+=== CELL 6 (code) ===
+session = requests.Session()
+session.headers.update({"User-Agent": f"{CONFIG['tool']} ({CONFIG['email']})"})
+
+def pause():
+    time.sleep(REQUEST_INTERVAL)
+
+def retry_entrez(function, **kwargs):
+    last_error = None
+    for attempt in range(1, CONFIG["max_retries"] + 1):
+        try:
+            pause()
+            with function(**kwargs) as handle:
+                return Entrez.read(handle)
+        except Exception as exc:
+            last_error = exc
+            if attempt < CONFIG["max_retries"]:
+                time.sleep(min(60, 2 ** attempt))
+    raise RuntimeError(f"Entrez request failed: {function.__name__}") from last_error
+
+def retry_get(url, params=None):
+    last_error = None
+    for attempt in range(1, CONFIG["max_retries"] + 1):
+        try:
+            pause()
+            response = session.get(url, params=params, timeout=CONFIG["timeout_seconds"])
+            if response.status_code == 429:
+                time.sleep(min(60, 2 ** attempt))
+                continue
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            last_error = exc
+            if attempt < CONFIG["max_retries"]:
+                time.sleep(min(60, 2 ** attempt))
+    raise RuntimeError(f"HTTP request failed: {url}") from last_error
+
+def normalize_pmid_series(series):
+    return (
+        series.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+        .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "<NA>": pd.NA})
+    )
+
+def normalize_accession_series(series):
+    return (
+        series.astype("string").str.strip().str.upper()
+        .replace({"": pd.NA, "NAN": pd.NA, "NONE": pd.NA, "<NA>": pd.NA})
+    )
+
+def save_csv(df, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    return path
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+=== CELL 7 (markdown) ===
+## 4. Load Phase 3C inputs
+
+=== CELL 8 (code) ===
+GENOME_FILE = PHASE3_DIR / "01_Final_Genome_Metadata.csv"
+EVIDENCE_FILE = PHASE3_DIR / "02_Combined_Evidence_Ledger.csv"
+
+for path in [GENOME_FILE, EVIDENCE_FILE]:
+    if not path.exists():
+        raise FileNotFoundError(path)
+
+genomes = pd.read_csv(GENOME_FILE, low_memory=False)
+phase3_evidence = pd.read_csv(EVIDENCE_FILE, low_memory=False)
+
+assert genomes["Genome_ID"].notna().all()
+assert genomes["Genome_ID"].is_unique
+assert "BioProject_Accession" in genomes.columns
+
+genomes["BioProject_Accession"] = normalize_accession_series(genomes["BioProject_Accession"])
+genome_bioproject_map = (
+    genomes.loc[genomes["BioProject_Accession"].notna(), ["Genome_ID", "BioProject_Accession"]]
+    .drop_duplicates().reset_index(drop=True)
+)
+bioproject_inventory = (
+    genome_bioproject_map.groupby("BioProject_Accession", as_index=False)
+    .agg(Genome_Count=("Genome_ID", "nunique"))
+    .sort_values("Genome_Count", ascending=False).reset_index(drop=True)
+)
+print("Genomes:", f"{len(genomes):,}")
+print("Unique BioProjects:", f"{len(bioproject_inventory):,}")
+
+=== CELL 9 (markdown) ===
+## 5. Recover and consolidate existing publication links
+
+=== CELL 10 (code) ===
+candidate_link_files = [
+    OLD_PHASE4_DIR / "02_BioProject_Publication_Links.csv",
+    OLD_PHASE4_DIR / "02B_Fallback_Publication_Links.csv",
+    OLD_PHASE4_DIR / "checkpoints/01_BioProject_Publication_Links_checkpoint.csv",
+]
+link_parts = []
+for path in candidate_link_files:
+    if path.exists():
+        temp = pd.read_csv(path, low_memory=False)
+        for column in ["BioProject_Accession", "PMID", "Link_Method", "Retrieval_Status", "BioProject_UID", "Error_Message"]:
+            if column not in temp.columns:
+                temp[column] = pd.NA
+        temp["BioProject_Accession"] = normalize_accession_series(temp["BioProject_Accession"])
+        temp["PMID"] = normalize_pmid_series(temp["PMID"])
+        link_parts.append(temp[["BioProject_Accession", "BioProject_UID", "PMID", "Link_Method", "Retrieval_Status", "Error_Message"]])
+
+publication_links = (
+    pd.concat(link_parts, ignore_index=True).drop_duplicates().reset_index(drop=True)
+    if link_parts else pd.DataFrame(columns=["BioProject_Accession", "BioProject_UID", "PMID", "Link_Method", "Retrieval_Status", "Error_Message"])
+)
+valid_link_statuses = {"linked", "linked_fallback"}
+completed_projects = set(
+    publication_links.loc[
+        publication_links["Retrieval_Status"].isin(["linked", "linked_fallback", "no_link", "no_fallback_link"]),
+        "BioProject_Accession"
+    ].dropna().astype(str)
+)
+print("Recovered link rows:", f"{len(publication_links):,}")
+print("Completed BioProjects:", f"{len(completed_projects):,}")
+
+=== CELL 11 (markdown) ===
+## 6. Resume missing BioProject–PubMed linking
+
+=== CELL 12 (code) ===
+def get_bioproject_uid(accession):
+    result = retry_entrez(Entrez.esearch, db="bioproject", term=f"{accession}[Project Accession]", retmax=2)
+    ids = list(result.get("IdList", []))
+    return str(ids[0]) if ids else None
+
+def elink_bioproject_to_pubmed(uid):
+    result = retry_entrez(
+        Entrez.elink, dbfrom="bioproject", db="pubmed", id=str(uid),
+        linkname="bioproject_pubmed", cmd="neighbor", retmode="xml"
+    )
+    pmids = set()
+    for link_set in result:
+        for link_db in link_set.get("LinkSetDb", []):
+            for link in link_db.get("Link", []):
+                if link.get("Id") is not None:
+                    pmids.add(str(link["Id"]))
+    return sorted(pmids)
+
+def fallback_pubmed_search(accession):
+    result = retry_entrez(
+        Entrez.esearch, db="pubmed", term=f'"{accession}"[All Fields]', retmax=500
+    )
+    return sorted(set(map(str, result.get("IdList", []))))
+
+projects_remaining = [
+    accession for accession in bioproject_inventory["BioProject_Accession"].astype(str)
+    if accession not in completed_projects
+]
+records = publication_links.to_dict("records")
+
+for index, accession in enumerate(tqdm(projects_remaining, desc="Completing publication links"), start=1):
+    try:
+        uid = get_bioproject_uid(accession)
+        pmids = elink_bioproject_to_pubmed(uid) if uid else []
+        method = "NCBI_ELink"
+        if not pmids:
+            pmids = fallback_pubmed_search(accession)
+            method = "PubMed_accession_search"
+        if pmids:
+            for pmid in pmids:
+                records.append({
+                    "BioProject_Accession": accession,
+                    "BioProject_UID": uid,
+                    "PMID": pmid,
+                    "Link_Method": method,
+                    "Retrieval_Status": "linked" if method == "NCBI_ELink" else "linked_fallback",
+                    "Error_Message": pd.NA,
+                })
+        else:
+            records.append({
+                "BioProject_Accession": accession,
+                "BioProject_UID": uid,
+                "PMID": pd.NA,
+                "Link_Method": method,
+                "Retrieval_Status": "no_link",
+                "Error_Message": pd.NA,
+            })
+    except Exception as exc:
+        records.append({
+            "BioProject_Accession": accession,
+            "BioProject_UID": pd.NA,
+            "PMID": pd.NA,
+            "Link_Method": pd.NA,
+            "Retrieval_Status": "failed",
+            "Error_Message": str(exc),
+        })
+    if index % CONFIG["checkpoint_every"] == 0:
+        save_csv(pd.DataFrame(records).drop_duplicates(), CHECKPOINT_DIR / "BioProject_Publication_Links_checkpoint.csv")
+
+publication_links = pd.DataFrame(records).drop_duplicates().reset_index(drop=True)
+publication_links["PMID"] = normalize_pmid_series(publication_links["PMID"])
+save_csv(publication_links, PHASE4_DIR / "01_BioProject_Publication_Links.csv")
+print("Linked BioProjects:", publication_links.loc[publication_links["Retrieval_Status"].isin(valid_link_statuses), "BioProject_Accession"].nunique())
+print("Unique PMIDs:", publication_links["PMID"].dropna().nunique())
+
+=== CELL 13 (markdown) ===
+## 7. Recover, deduplicate, and complete PubMed metadata
+
+=== CELL 14 (code) ===
+candidate_pubmed_files = [
+    OLD_PHASE4_DIR / "03_PubMed_Metadata.csv",
+    OLD_PHASE4_DIR / "checkpoints/02_PubMed_Metadata_checkpoint.csv",
+]
+pubmed_parts = []
+for path in candidate_pubmed_files:
+    if path.exists():
+        temp = pd.read_csv(path, low_memory=False)
+        if "PMID" in temp.columns:
+            temp["PMID"] = normalize_pmid_series(temp["PMID"])
+            pubmed_parts.append(temp)
+
+pubmed_metadata = pd.concat(pubmed_parts, ignore_index=True) if pubmed_parts else pd.DataFrame()
+if not pubmed_metadata.empty:
+    status_priority = {"success": 5, "not_returned": 2, "failed": 1}
+    pubmed_metadata["_status_rank"] = pubmed_metadata.get("Retrieval_Status", pd.Series(pd.NA, index=pubmed_metadata.index)).map(status_priority).fillna(0)
+    for column, rank_name in [("Abstract", "_abstract_rank"), ("PMCID", "_pmcid_rank"), ("Title", "_title_rank")]:
+        pubmed_metadata[rank_name] = pubmed_metadata.get(column, pd.Series(pd.NA, index=pubmed_metadata.index)).astype("string").fillna("").str.strip().ne("").astype(int)
+    pubmed_metadata = (
+        pubmed_metadata.sort_values(["PMID", "_status_rank", "_abstract_rank", "_pmcid_rank", "_title_rank"], ascending=[True, False, False, False, False])
+        .drop_duplicates("PMID", keep="first")
+        .drop(columns=["_status_rank", "_abstract_rank", "_pmcid_rank", "_title_rank"])
+        .reset_index(drop=True)
+    )
+
+linked_pmids = sorted(publication_links.loc[publication_links["Retrieval_Status"].isin(valid_link_statuses), "PMID"].dropna().astype(str).unique())
+existing_pmids = set(pubmed_metadata["PMID"].dropna().astype(str) if not pubmed_metadata.empty else [])
+missing_pmids = [pmid for pmid in linked_pmids if pmid not in existing_pmids]
+
+def safe_text(value):
+    return "" if value is None else str(value).strip()
+
+def parse_pubmed_article(article):
+    medline = article.get("MedlineCitation", {})
+    article_data = medline.get("Article", {})
+    journal = article_data.get("Journal", {})
+    issue = journal.get("JournalIssue", {})
+    pub_date = issue.get("PubDate", {})
+    abstract_parts = []
+    for part in article_data.get("Abstract", {}).get("AbstractText", []):
+        label = getattr(part, "attributes", {}).get("Label")
+        text = safe_text(part)
+        abstract_parts.append(f"{label}: {text}" if label else text)
+    doi = pd.NA
+    pmcid = pd.NA
+    for article_id in article.get("PubmedData", {}).get("ArticleIdList", []):
+        id_type = getattr(article_id, "attributes", {}).get("IdType")
+        if id_type == "doi": doi = safe_text(article_id)
+        elif id_type == "pmc": pmcid = safe_text(article_id)
+    return {
+        "PMID": safe_text(medline.get("PMID")),
+        "PMCID": pmcid,
+        "DOI": doi,
+        "Title": safe_text(article_data.get("ArticleTitle")),
+        "Abstract": " ".join(abstract_parts).strip(),
+        "Journal": safe_text(journal.get("Title")),
+        "Publication_Year": safe_text(pub_date.get("Year")) or safe_text(pub_date.get("MedlineDate"))[:4] or pd.NA,
+        "Retrieval_Status": "success",
+    }
+
+new_records = []
+for start in tqdm(range(0, len(missing_pmids), CONFIG["pubmed_batch_size"]), desc="Completing PubMed metadata"):
+    batch = missing_pmids[start:start + CONFIG["pubmed_batch_size"]]
+    try:
+        pause()
+        with Entrez.efetch(db="pubmed", id=",".join(batch), rettype="medline", retmode="xml") as handle:
+            result = Entrez.read(handle)
+        for article in result.get("PubmedArticle", []):
+            new_records.append(parse_pubmed_article(article))
+    except Exception as exc:
+        for pmid in batch:
+            new_records.append({"PMID": pmid, "Retrieval_Status": "failed", "Error_Message": str(exc)})
+
+if new_records:
+    pubmed_metadata = pd.concat([pubmed_metadata, pd.DataFrame(new_records)], ignore_index=True)
+pubmed_metadata["PMID"] = normalize_pmid_series(pubmed_metadata["PMID"])
+pubmed_metadata = pubmed_metadata.drop_duplicates("PMID", keep="first").reset_index(drop=True)
+pubmed_metadata["Has_Abstract"] = pubmed_metadata.get("Abstract", pd.Series(pd.NA, index=pubmed_metadata.index)).astype("string").fillna("").str.strip().ne("")
+pubmed_metadata["Has_PMCID"] = pubmed_metadata.get("PMCID", pd.Series(pd.NA, index=pubmed_metadata.index)).astype("string").fillna("").str.strip().ne("")
+save_csv(pubmed_metadata, PHASE4_DIR / "02_PubMed_Metadata.csv")
+print("PubMed rows:", len(pubmed_metadata))
+print("Unique PMIDs:", pubmed_metadata["PMID"].nunique())
+print("Duplicate PMID rows:", pubmed_metadata["PMID"].duplicated().sum())
+
+=== CELL 15 (markdown) ===
+## 8. Recover and complete PMC full-text retrieval
+
+=== CELL 16 (code) ===
+pmcids = sorted(pubmed_metadata.loc[pubmed_metadata["Has_PMCID"], "PMCID"].dropna().astype(str).str.upper().unique())
+candidate_fulltext_files = [
+    OLD_PHASE4_DIR / "04_PMC_Fulltext_Index.csv",
+    OLD_PHASE4_DIR / "checkpoints/03_PMC_Fulltext_Index_checkpoint.csv",
+]
+fulltext_parts = []
+for path in candidate_fulltext_files:
+    if path.exists():
+        temp = pd.read_csv(path, low_memory=False)
+        if "PMCID" in temp.columns:
+            temp["PMCID"] = normalize_accession_series(temp["PMCID"])
+            fulltext_parts.append(temp)
+pmc_fulltext_index = (
+    pd.concat(fulltext_parts, ignore_index=True).drop_duplicates("PMCID", keep="last").reset_index(drop=True)
+    if fulltext_parts else pd.DataFrame()
+)
+completed_pmcids = set(
+    pmc_fulltext_index.loc[pmc_fulltext_index.get("Full_Text_Status", pd.Series(dtype="string")).eq("available"), "PMCID"].dropna().astype(str)
+    if not pmc_fulltext_index.empty else []
+)
+fulltext_records = pmc_fulltext_index.to_dict("records")
+
+def bioc_passages(payload):
+    documents = payload if isinstance(payload, list) else [payload]
+    records = []
+    for document in documents:
+        for passage in document.get("passages", []):
+            text = str(passage.get("text", "")).strip()
+            if not text: continue
+            infons = passage.get("infons", {}) or {}
+            section = infons.get("section_type") or infons.get("type") or infons.get("section") or "unknown"
+            records.append({"Section": str(section), "Text": text})
+    return records
+
+for pmcid in tqdm([x for x in pmcids if x not in completed_pmcids], desc="Completing PMC full text"):
+    url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/{pmcid}/unicode"
+    try:
+        response = retry_get(url)
+        payload = response.json()
+        output_path = PMC_JSON_DIR / f"{pmcid}.json"
+        with open(output_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        passages = bioc_passages(payload)
+        fulltext_records.append({
+            "PMCID": pmcid,
+            "Full_Text_Status": "available",
+            "Local_Path": str(output_path),
+            "Passage_Count": len(passages),
+            "Character_Count": sum(len(x["Text"]) for x in passages),
+            "SHA256": sha256_file(output_path),
+            "Error_Message": pd.NA,
+        })
+    except Exception as exc:
+        fulltext_records.append({
+            "PMCID": pmcid,
+            "Full_Text_Status": "unavailable_or_failed",
+            "Local_Path": pd.NA,
+            "Passage_Count": 0,
+            "Character_Count": 0,
+            "SHA256": pd.NA,
+            "Error_Message": str(exc),
+        })
+pmc_fulltext_index = pd.DataFrame(fulltext_records).drop_duplicates("PMCID", keep="last").reset_index(drop=True)
+save_csv(pmc_fulltext_index, PHASE4_DIR / "03_PMC_Fulltext_Index.csv")
+display(pmc_fulltext_index["Full_Text_Status"].value_counts(dropna=False))
+
+=== CELL 17 (markdown) ===
+## 9. Build final publication corpus and sentences
+
+=== CELL 18 (code) ===
+document_records = []
+for _, row in pubmed_metadata.iterrows():
+    abstract = str(row.get("Abstract", "")).strip()
+    if abstract and abstract.lower() not in {"nan", "none", "<na>"}:
+        document_records.append({
+            "Document_ID": f"PMID:{row['PMID']}:ABSTRACT",
+            "PMID": row["PMID"],
+            "PMCID": row.get("PMCID", pd.NA),
+            "Source_Type": "PubMed_Abstract",
+            "Section": "Abstract",
+            "Text": abstract,
+        })
+
+available_fulltext = pmc_fulltext_index.loc[pmc_fulltext_index["Full_Text_Status"].eq("available")].copy()
+for _, row in tqdm(available_fulltext.iterrows(), total=len(available_fulltext), desc="Loading PMC full text"):
+    path = Path(str(row["Local_Path"]))
+    if not path.exists():
+        old_candidates = list(OLD_PHASE4_DIR.rglob(f"{row['PMCID']}.json"))
+        if old_candidates: path = old_candidates[0]
+    if not path.exists(): continue
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        pmcid = str(row["PMCID"])
+        pmid_match = pubmed_metadata.loc[pubmed_metadata["PMCID"].astype("string").eq(pmcid), "PMID"]
+        pmid = str(pmid_match.iloc[0]) if not pmid_match.empty else pd.NA
+        for index, passage in enumerate(bioc_passages(payload), start=1):
+            document_records.append({
+                "Document_ID": f"{pmcid}:PASSAGE:{index}",
+                "PMID": pmid,
+                "PMCID": pmcid,
+                "Source_Type": "PMC_Full_Text",
+                "Section": passage["Section"],
+                "Text": passage["Text"],
+            })
+    except Exception:
+        continue
+
+document_corpus = pd.DataFrame(document_records).drop_duplicates("Document_ID").reset_index(drop=True)
+nlp = spacy.blank("en")
+nlp.add_pipe("sentencizer")
+sentence_records = []
+for _, row in tqdm(document_corpus.iterrows(), total=len(document_corpus), desc="Sentence segmentation"):
+    doc = nlp(str(row["Text"]))
+    for sentence_number, sentence in enumerate(doc.sents, start=1):
+        text = sentence.text.strip()
+        if len(text) < 20: continue
+        sentence_records.append({
+            "Evidence_Sentence_ID": f"{row['Document_ID']}:SENT:{sentence_number}",
+            "Document_ID": row["Document_ID"],
+            "PMID": row.get("PMID", pd.NA),
+            "PMCID": row.get("PMCID", pd.NA),
+            "Source_Type": row["Source_Type"],
+            "Section": row["Section"],
+            "Sentence_Number": sentence_number,
+            "Sentence_Text": text,
+        })
+publication_sentences = pd.DataFrame(sentence_records)
+publication_sentences["PMID"] = normalize_pmid_series(publication_sentences["PMID"])
+save_csv(publication_sentences, PHASE4_DIR / "04_Publication_Sentences.csv")
+print("Documents:", f"{len(document_corpus):,}")
+print("Sentences:", f"{len(publication_sentences):,}")
+
+=== CELL 19 (markdown) ===
+## 10. Domain NLP extraction
+
+=== CELL 20 (code) ===
+CATEGORY_PATTERNS = {
+    "Geography": [r"\b(?:country|region|province|state|city|district|hospital|centre|center)\b"],
+    "Collection_Date": [r"\b(?:collected|isolated|sampled|recovered)\b.{0,50}\b(?:19|20)\d{2}\b"],
+    "Host": [r"\b(?:human|patient|adult|child|infant|neonate|animal|cattle|bovine|pig|swine|poultry|chicken|dog|canine|cat|feline|wildlife)\b"],
+    "Isolation_Source": [r"\b(?:blood|urine|sputum|stool|faeces|feces|rectal swab|wound|respiratory|cerebrospinal fluid|CSF|soil|water|wastewater|food|milk)\b"],
+    "Infection_Status": [r"\b(?:infection|infected|colonization|colonisation|colonized|colonised|carriage|carrier|asymptomatic)\b"],
+    "Resistance_Phenotype": [r"\b(?:resistant|resistance|susceptible|susceptibility|multidrug-resistant|MDR|extensively drug-resistant|XDR|carbapenem-resistant|ESBL)\b"],
+    "Resistance_Gene": [r"\b(?:blaKPC|blaNDM|blaOXA[- ]?48|blaCTX[- ]?M|blaSHV|blaTEM|mcr-\d+|qnr[A-Z]?\d*|aac\([^)]+\)|rmt[A-Z]\d*)\b", r"\b(?:KPC-\d+|NDM-\d+|OXA-\d+|CTX-M-\d+|SHV-\d+|TEM-\d+)\b"],
+    "Antibiotic_AST": [r"\b(?:MIC|minimum inhibitory concentration|disk diffusion|broth microdilution|antimicrobial susceptibility testing|AST)\b", r"\b(?:meropenem|imipenem|ertapenem|doripenem|ceftazidime|ceftriaxone|cefepime|colistin|tigecycline|ciprofloxacin|amikacin|gentamicin)\b"],
+    "Virulence": [r"\b(?:virulence|hypervirulent|hypermucoviscous|rmpA2?|iuc[A-D]?|iro[A-E]?|yersiniabactin|aerobactin|salmochelin|colibactin)\b"],
+    "Sequence_Type": [r"\b(?:sequence type|ST)\s*[-:]?\s*\d+\b", r"\b(?:clonal group|clonal complex|CG|CC)\s*[-:]?\s*\d+\b"],
+    "Plasmid_MGE": [r"\b(?:plasmid|replicon|IncF|IncX|IncL|IncM|IncN|IncR|ColRNAI|integron|transposon|insertion sequence|mobile genetic element)\b"],
+    "Transmission_Outbreak": [r"\b(?:outbreak|transmission|spread|cluster|nosocomial|hospital-acquired|community-acquired|cross-transmission)\b"],
+    "Clinical_Outcome": [r"\b(?:mortality|death|died|survival|fatal|sepsis|bacteremia|bacteraemia|pneumonia|meningitis|liver abscess)\b"],
+}
+COMPILED_PATTERNS = {category: [re.compile(pattern, flags=re.I) for pattern in patterns] for category, patterns in CATEGORY_PATTERNS.items()}
+NEGATION_PATTERN = re.compile(r"\b(?:no|not|neither|without|absence of|did not|was not|were not)\b", flags=re.I)
+
+def score_evidence(sentence, source_type, section, pattern_count):
+    score = 0.50
+    score += 0.10 if source_type == "PMC_Full_Text" else 0.05
+    section_lower = str(section).lower()
+    if any(x in section_lower for x in ["result", "method", "material"]): score += 0.10
+    elif "abstract" in section_lower: score += 0.08
+    elif any(x in section_lower for x in ["discussion", "conclusion"]): score += 0.03
+    score += min(0.15, 0.03 * pattern_count)
+    if re.search(r"\b(?:n\s*=\s*\d+|\d+\s+(?:isolates|strains|patients|samples|genomes))\b", sentence, flags=re.I): score += 0.06
+    if re.search(r"\b(?:we found|we identified|we detected|results showed|was isolated|were collected)\b", sentence, flags=re.I): score += 0.05
+    if NEGATION_PATTERN.search(sentence): score -= 0.04
+    return round(max(0, min(1, score)), 3)
+
+evidence_records = []
+for _, row in tqdm(publication_sentences.iterrows(), total=len(publication_sentences), desc="NLP extraction"):
+    sentence = row["Sentence_Text"]
+    for category, patterns in COMPILED_PATTERNS.items():
+        terms = []
+        for pattern in patterns:
+            terms.extend(match.group(0) for match in pattern.finditer(sentence))
+        if not terms: continue
+        confidence = score_evidence(sentence, row["Source_Type"], row["Section"], len(terms))
+        if confidence >= CONFIG["minimum_high_confidence"]: status = "high_confidence"
+        elif confidence >= CONFIG["minimum_review_confidence"]: status = "manual_review"
+        else: status = "low_confidence"
+        evidence_records.append({
+            **row.to_dict(),
+            "Evidence_Category": category,
+            "Matched_Terms": "; ".join(dict.fromkeys(terms)),
+            "Pattern_Count": len(terms),
+            "Negation_Flag": bool(NEGATION_PATTERN.search(sentence)),
+            "NLP_Priority_Score": confidence,
+            "Validation_Status": status,
+            "Extraction_Method": "transparent_rule_based_NLP_v2",
+        })
+publication_evidence = pd.DataFrame(evidence_records)
+publication_evidence.insert(0, "Phase4_Evidence_ID", [f"P4_EVID_{i:09d}" for i in range(1, len(publication_evidence) + 1)])
+save_csv(publication_evidence, PHASE4_DIR / "05_Publication_NLP_Evidence.csv")
+display(publication_evidence["Validation_Status"].value_counts(dropna=False))
+
+=== CELL 21 (markdown) ===
+## 11. Link evidence to BioProjects and genomes
+
+=== CELL 22 (code) ===
+linked_publications = publication_links.loc[
+    publication_links["Retrieval_Status"].isin(valid_link_statuses) & publication_links["PMID"].notna()
+].copy()
+publication_bioproject_map = linked_publications[["BioProject_Accession", "PMID", "Link_Method"]].drop_duplicates().reset_index(drop=True)
+publication_evidence["PMID"] = normalize_pmid_series(publication_evidence["PMID"])
+publication_bioproject_map["PMID"] = normalize_pmid_series(publication_bioproject_map["PMID"])
+nlp_evidence_with_bioproject = publication_evidence.merge(publication_bioproject_map, on="PMID", how="left", validate="many_to_many").reset_index(drop=True)
+pubmed_metadata_for_merge = pubmed_metadata[[column for column in ["PMID", "PMCID", "DOI", "Title", "Journal", "Publication_Year"] if column in pubmed_metadata.columns]].drop_duplicates("PMID")
+genome_publication_links = (
+    genome_bioproject_map.merge(publication_bioproject_map, on="BioProject_Accession", how="inner", validate="many_to_many")
+    .merge(pubmed_metadata_for_merge, on="PMID", how="left", validate="many_to_one")
+    .drop_duplicates().reset_index(drop=True)
+)
+save_csv(nlp_evidence_with_bioproject, PHASE4_DIR / "06_NLP_Evidence_With_BioProject.csv")
+save_csv(genome_publication_links, PHASE4_DIR / "07_Genome_Publication_Links.csv")
+print("Genomes linked to publications:", f"{genome_publication_links['Genome_ID'].nunique():,}")
+print("Genome-publication rows:", f"{len(genome_publication_links):,}")
+
+=== CELL 23 (markdown) ===
+## 12. Unique evidence-level manual-review queue
+
+=== CELL 24 (code) ===
+review_bioproject_summary = (
+    nlp_evidence_with_bioproject.loc[nlp_evidence_with_bioproject["BioProject_Accession"].notna()]
+    .groupby("Phase4_Evidence_ID", as_index=False)
+    .agg(
+        Linked_BioProjects=("BioProject_Accession", lambda values: "; ".join(sorted(set(str(v) for v in values if pd.notna(v))))),
+        Linked_BioProject_Count=("BioProject_Accession", "nunique"),
+    )
+)
+manual_review_queue = (
+    publication_evidence.loc[publication_evidence["Validation_Status"].isin(["manual_review", "low_confidence"])]
+    .merge(review_bioproject_summary, on="Phase4_Evidence_ID", how="left", validate="one_to_one")
+    .drop_duplicates("Phase4_Evidence_ID").reset_index(drop=True)
+)
+manual_review_queue["Linked_BioProject_Count"] = manual_review_queue["Linked_BioProject_Count"].fillna(0).astype(int)
+for column in ["Reviewer_Decision", "Reviewer_Corrected_Category", "Reviewer_Corrected_Value", "Reviewer_Name", "Reviewer_Date", "Reviewer_Notes"]:
+    manual_review_queue[column] = pd.NA
+save_csv(manual_review_queue, PHASE4_DIR / "08_Phase4_Manual_Review_Queue.csv")
+print("Unique review rows:", f"{len(manual_review_queue):,}")
+print("Duplicate evidence IDs:", manual_review_queue["Phase4_Evidence_ID"].duplicated().sum())
+
+=== CELL 25 (markdown) ===
+## 13. Final QC, metrics, and exports
+
+=== CELL 26 (code) ===
+qc_rows = []
+def add_qc(test, passed, observed):
+    qc_rows.append({"QC_Test": test, "Status": "PASS" if passed else "FAIL", "Observed": observed})
+
+add_qc("Genome count preserved", len(genomes) == 124081, len(genomes))
+add_qc("Genome_ID unique", genomes["Genome_ID"].is_unique, int(genomes["Genome_ID"].duplicated().sum()))
+add_qc("Publication links have valid PMIDs", linked_publications["PMID"].notna().all(), int(linked_publications["PMID"].isna().sum()))
+add_qc("PubMed metadata unique by PMID", pubmed_metadata["PMID"].is_unique, {"rows": int(len(pubmed_metadata)), "unique": int(pubmed_metadata["PMID"].nunique()), "duplicates": int(pubmed_metadata["PMID"].duplicated().sum())})
+add_qc("Phase4 evidence IDs unique", publication_evidence["Phase4_Evidence_ID"].is_unique, int(publication_evidence["Phase4_Evidence_ID"].duplicated().sum()))
+add_qc("NLP scores between 0 and 1", publication_evidence["NLP_Priority_Score"].between(0, 1, inclusive="both").all(), (float(publication_evidence["NLP_Priority_Score"].min()), float(publication_evidence["NLP_Priority_Score"].max())))
+add_qc("Review queue unique by evidence ID", manual_review_queue["Phase4_Evidence_ID"].is_unique, int(manual_review_queue["Phase4_Evidence_ID"].duplicated().sum()))
+add_qc("Review queue excludes high-confidence evidence", not manual_review_queue["Validation_Status"].eq("high_confidence").any(), int(manual_review_queue["Validation_Status"].eq("high_confidence").sum()))
+
+phase4_qc_summary = pd.DataFrame(qc_rows)
+summary_metrics = {
+    "Input_genomes": int(len(genomes)),
+    "Unique_BioProjects": int(len(bioproject_inventory)),
+    "BioProjects_linked_to_publications": int(linked_publications["BioProject_Accession"].nunique()),
+    "Unique_PMIDs": int(linked_publications["PMID"].nunique()),
+    "PubMed_records": int(len(pubmed_metadata)),
+    "Records_with_abstracts": int(pubmed_metadata["Has_Abstract"].sum()),
+    "Unique_PMCIDs": int(pubmed_metadata["Has_PMCID"].sum()),
+    "PMC_fulltext_available": int(pmc_fulltext_index["Full_Text_Status"].eq("available").sum()),
+    "Publication_sentences": int(len(publication_sentences)),
+    "NLP_evidence_rows": int(len(publication_evidence)),
+    "High_confidence_NLP_rows": int(publication_evidence["Validation_Status"].eq("high_confidence").sum()),
+    "Manual_review_rows": int(len(manual_review_queue)),
+    "Genomes_linked_to_publications": int(genome_publication_links["Genome_ID"].nunique()),
+}
+summary_metrics_df = pd.DataFrame(summary_metrics.items(), columns=["Metric", "Value"])
+save_csv(phase4_qc_summary, PHASE4_DIR / "09_Phase4_QC_Summary.csv")
+save_csv(summary_metrics_df, PHASE4_DIR / "10_Phase4_Summary_Metrics.csv")
+with open(PHASE4_DIR / "10_Phase4_Summary_Metrics.json", "w", encoding="utf-8") as handle:
+    json.dump(summary_metrics, handle, indent=2)
+review_workbook = PHASE4_DIR / "11_Phase4_Review_Workbook.xlsx"
+with pd.ExcelWriter(review_workbook, engine="openpyxl") as writer:
+    summary_metrics_df.to_excel(writer, sheet_name="Summary", index=False)
+    phase4_qc_summary.to_excel(writer, sheet_name="QC", index=False)
+    manual_review_queue.to_excel(writer, sheet_name="NLP_Review", index=False)
+    publication_links.loc[~publication_links["Retrieval_Status"].isin(valid_link_statuses)].to_excel(writer, sheet_name="Unlinked_BioProjects", index=False)
+
+display(phase4_qc_summary)
+display(summary_metrics_df)
+failed = phase4_qc_summary.loc[phase4_qc_summary["Status"].eq("FAIL")]
+if not failed.empty:
+    raise AssertionError("Phase 4 QC failed:\n" + failed.to_string(index=False))
+print("\nPASS: robust Phase 4 completed successfully.")
+print("Final output folder:", PHASE4_DIR)
+
+=== CELL 27 (markdown) ===
+## Final outputs
+
+- `01_BioProject_Publication_Links.csv`
+- `02_PubMed_Metadata.csv`
+- `03_PMC_Fulltext_Index.csv`
+- `04_Publication_Sentences.csv`
+- `05_Publication_NLP_Evidence.csv`
+- `06_NLP_Evidence_With_BioProject.csv`
+- `07_Genome_Publication_Links.csv`
+- `08_Phase4_Manual_Review_Queue.csv`
+- `09_Phase4_QC_Summary.csv`
+- `10_Phase4_Summary_Metrics.csv`
+- `10_Phase4_Summary_Metrics.json`
+- `11_Phase4_Review_Workbook.xlsx`
+
+The invalid supplementary-file count from the earlier notebook is intentionally excluded. Supplementary-table evidence already recovered and validated in Phase 3C remains preserved in the Phase 3C evidence ledger.

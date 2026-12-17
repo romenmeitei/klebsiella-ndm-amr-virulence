@@ -1,0 +1,16 @@
+Stage,Stratum,Category,Accept,Correct,Reject,Insufficient_Evidence,Not_Applicable,Reviewed,Evaluable,Semantic,Semantic_PPV,Exact_PPV,Correction_rate,Population_auto,IPW_auto
+5F,Auto_Retained_Primary,Antibiotic_AST,20,10,4,1,0,35,34,30,0.8823529411764706,0.5882352941176471,0.29411764705882354,51.0,1.457142857142857
+5F,Auto_Retained_Primary,Resistance_Gene,190,20,47,8,0,265,257,210,0.8171206225680934,0.7392996108949417,0.07782101167315175,389.0,1.4679245283018867
+5F,Manual_Abstention_Audit,Antibiotic_AST,2,0,3,1,0,6,5,2,0.4,0.4,0.0,,
+5F,Manual_Abstention_Audit,Clinical_Outcome,2,0,3,0,0,5,5,2,0.4,0.4,0.0,,
+5F,Manual_Abstention_Audit,Collection_Date,1,0,4,0,0,5,5,1,0.2,0.2,0.0,,
+5F,Manual_Abstention_Audit,Geography,6,0,3,0,0,9,9,6,0.6666666666666666,0.6666666666666666,0.0,,
+5F,Manual_Abstention_Audit,Host,9,0,7,1,0,17,16,9,0.5625,0.5625,0.0,,
+5F,Manual_Abstention_Audit,Infection_Status,5,0,5,0,0,10,10,5,0.5,0.5,0.0,,
+5F,Manual_Abstention_Audit,Isolation_Source,2,0,4,0,0,6,6,2,0.3333333333333333,0.3333333333333333,0.0,,
+5F,Manual_Abstention_Audit,Plasmid_MGE,7,4,28,0,0,39,39,11,0.28205128205128205,0.1794871794871795,0.10256410256410256,,
+5F,Manual_Abstention_Audit,Resistance_Gene,1,0,3,1,0,5,4,1,0.25,0.25,0.0,,
+5F,Manual_Abstention_Audit,Resistance_Phenotype,6,0,8,0,0,14,14,6,0.42857142857142855,0.42857142857142855,0.0,,
+5F,Manual_Abstention_Audit,Sequence_Type,9,2,1,0,0,12,12,11,0.9166666666666666,0.75,0.16666666666666666,,
+5F,Manual_Abstention_Audit,Transmission_Outbreak,4,0,5,1,0,10,9,4,0.4444444444444444,0.4444444444444444,0.0,,
+5F,Manual_Abstention_Audit,Virulence,6,0,6,0,0,12,12,6,0.5,0.5,0.0,,

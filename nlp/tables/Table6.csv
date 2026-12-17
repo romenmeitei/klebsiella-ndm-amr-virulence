@@ -1,0 +1,14 @@
+Metric,Estimate,CI_low,CI_high,Criterion,Direction,Gate_result,Scope
+Weighted semantic PPV,0.8246927864011327,0.7686335850797675,0.8788014125429647,0.95,>=,FAIL,"Automatic; IPW, grouped bootstrap"
+Lower grouped-bootstrap PPV bound,0.7686335850797675,,,0.9,>=,FAIL,Automatic; IPW
+Weighted correction rate,0.10292871280375591,0.06799356543384316,0.14104861077674874,0.05,<=,FAIL,"Automatic; IPW, grouped bootstrap"
+Evaluable fraction,0.97,,,0.95,>=,PASS,Automatic; 291/300
+Weighted exact PPV,0.7217640735973769,0.6599688222242176,0.7816134306467117,,,,"Automatic; IPW, grouped bootstrap"
+Weighted rejection rate,0.17530721359886728,,,,,,Automatic; IPW
+Raw semantic PPV,0.8247422680412371,0.7769092809201639,0.8641131884298439,,,,240/291; unweighted Wilson interval
+Raw exact PPV,0.7216494845360825,0.6675222598272593,0.7700010129036984,,,,210/291; unweighted Wilson interval
+Raw correction rate,0.10309278350515463,0.07317196113146313,0.14335613188519392,,,,30/291; unweighted Wilson interval
+Abstention semantic yield,0.4520547945205479,0.37358587754894446,0.5329820368975312,,,,66/146; unweighted Wilson interval
+ROC-AUC,0.759866287481914,,,,,,All 437 evaluable records; unweighted
+Average precision,0.8328872697440303,,,,,,All 437 evaluable records; unweighted
+Brier score,0.17032613184440706,,,,,,All 437 evaluable records; unweighted
