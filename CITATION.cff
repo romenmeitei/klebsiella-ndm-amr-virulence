@@ -1,16 +1,22 @@
 cff-version: 1.2.0
 message: "Please cite this reporting resource and the associated manuscript when bibliographic details are available. See LICENSE_STATUS.md for file-specific licensing."
-title: "Reporting data and code for: NDM Expansion and AMR–Virulence Convergence in Klebsiella: Insights and Caveats from 124,063 Genomes"
+title: "Reporting data and code for: BioProject weighting changes estimates of temporal trends in carbapenemase and siderophore markers in Klebsiella"
 type: dataset
-version: "1.1.0"
+version: "1.2.0"
+date-released: 2026-12-31
 authors:
   - family-names: "Lourembam"
     given-names: "Romen Meitei"
+    affiliation: "Institute of Bioresources and Sustainable Development, Takyelpat, Imphal 795001, Manipur, India"
   - family-names: "Sharma"
-    given-names: "Nanaocha H."
+    given-names: "H. Nanaocha"
+    affiliation: "Institute of Bioresources and Sustainable Development, Takyelpat, Imphal 795001, Manipur, India"
   - family-names: "Thorat"
     given-names: "Sunil S"
+    affiliation: "Institute of Bioresources and Sustainable Development, Takyelpat, Imphal 795001, Manipur, India"
   - family-names: "Devi"
     given-names: "Sarangthem Indira"
+    affiliation: "Institute of Bioresources and Sustainable Development, Takyelpat, Imphal 795001, Manipur, India"
+    email: "indira.ibsd@nic.in"
 repository-code: "https://github.com/romenmeitei/klebsiella-ndm-amr-virulence"
-abstract: "Reporting-level reproducibility resource for 124,063 included Klebsiella assemblies: aggregate analytical inputs, accession inclusion manifest, frozen manuscript reporting assets, and reproducible table and revised figure workflows. Includes NLP validation reporting, metadata restoration and selected historical source references. Not a complete genome-level analytical pipeline. Mixed licenses: MIT for eligible original code and CC BY 4.0 for eligible original research data and figures, subject to the file-specific scope in LICENSE_STATUS.md."
+abstract: "Aggregate reporting data and code for 124,063 Klebsiella assemblies. Version 1.2.0 compares pooled and equally weighted BioProject estimates across periods, separates eligibility and weighting effects, and reports sensitivity analyses and grouped date-review results. Earlier reporting assets remain available. The resource does not reproduce genome-level processing. See LICENSE_STATUS.md for file-specific rights."

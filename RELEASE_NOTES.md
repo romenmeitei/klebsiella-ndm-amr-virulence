@@ -1,3 +1,9 @@
+# v1.2.0 — BioProject weighting and date review
+
+Version 1.2.0 adds the [statistical supplement](releases/r6/) for the current manuscript. It includes aggregate inputs, analysis and verification scripts, Tables S1–S4, Figures 1–3 and supplementary notes. The date review covers three samples assessed by one author. Individual forms and the scoring key are excluded.
+
+The author list, affiliation and correspondence have been updated. Earlier releases retain their original titles and numbering. The aggregate comparisons do not estimate adjusted temporal effects.
+
 # v1.1.0 — NLP and metadata validation supplement
 
 This version extends the v1.0.0 genomic epidemiology

@@ -1,0 +1,4 @@
+group,frame,reviewed,agree,disagree,unclear,unavailable,updated,agreement_pct,lower95_pct,upper95_pct,disagreement_pct,disagreement_upper95_pct
+2010-2024,104338,300,300,0,0,0,55,100,98.78,100,0,1.22
+2025,4127,30,30,0,0,0,6,100,88.43,100,0,11.57
+withdrawn_year,1485,50,50,0,0,0,3,100,92.89,100,0,7.11

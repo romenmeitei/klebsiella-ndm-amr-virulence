@@ -21,7 +21,7 @@ The authors' eligible original research data compilations and figures in the fol
 - releases/r1h/figures/*
 - releases/r1h/historical_carry_forward/figures/*
 
-Attribution: Romen Meitei Lourembam, Nanaocha H. Sharma, Sunil S Thorat, Sarangthem Indira Devi. Cite the associated manuscript and the versioned repository/archival resource; identify any modifications.
+Attribution: Romen Meitei Lourembam, H. Nanaocha Sharma, Sunil S Thorat, Sarangthem Indira Devi. Cite the associated manuscript and the versioned repository/archival resource; identify any modifications.
 
 ## Boundaries
 
@@ -49,3 +49,7 @@ Third-party materials retain their original terms.
 No additional license is granted for other documentation
 or third-party content. The minimized validation inputs
 are not asserted to be fully anonymous.
+
+## Version 1.2.0
+
+Existing license terms continue to apply to previously released files, including copies of the aggregate inputs. This update grants no additional license for new material in releases/r6/.
