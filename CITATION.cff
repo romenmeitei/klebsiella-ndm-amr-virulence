@@ -20,3 +20,4 @@ authors:
     email: "indira.ibsd@nic.in"
 repository-code: "https://github.com/romenmeitei/klebsiella-ndm-amr-virulence"
 abstract: "Aggregate reporting data and code for 124,063 Klebsiella assemblies. Version 1.2.0 compares pooled and equally weighted BioProject estimates across periods, separates eligibility and weighting effects, and reports sensitivity analyses and grouped date-review results. Earlier reporting assets remain available. The resource does not reproduce genome-level processing. See LICENSE_STATUS.md for file-specific rights."
+doi: "10.5281/zenodo.25818170"

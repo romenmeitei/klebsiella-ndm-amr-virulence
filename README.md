@@ -7,6 +7,8 @@ Institute of Bioresources and Sustainable Development, Takyelpat, Imphal 795001,
 **Corresponding author**  
 Dr. S. Indira Devi, Scientist F · [indira.ibsd@nic.in](mailto:indira.ibsd@nic.in)
 
+**Archived release**  [v1.2.0 on Zenodo](https://doi.org/10.5281/zenodo.25818170) · [GitHub release](https://github.com/romenmeitei/klebsiella-ndm-amr-virulence/releases/tag/v1.2.0)
+
 Version 1.2.0 adds the [statistical supplement](releases/r6/) for the current manuscript. It includes aggregate inputs, analysis and verification scripts, Tables S1–S4, Figures 1–3 and supplementary notes. The date review covers three samples assessed by one author. Individual forms and the scoring key are excluded.
 
 The author list, affiliation and correspondence have been updated. Earlier releases retain their original titles and numbering. The aggregate comparisons do not estimate adjusted temporal effects.
